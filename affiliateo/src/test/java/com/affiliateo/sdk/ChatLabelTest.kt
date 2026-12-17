@@ -10,8 +10,8 @@ import org.junit.Test
 class ChatLabelTest {
     private val bubble = ChatRules.Bubble(label = "Chat with us", labels = mapOf("es" to "Habla con nosotros", "pt" to "Fale conosco"))
 
-    private fun label(code: String? = null, bubble: ChatRules.Bubble = this.bubble, language: String = "en-US", opened: Boolean = false, hasToken: Boolean = false) =
-        ChatRules.bubbleLabel(code, bubble, language, opened, hasToken)
+    private fun label(code: String? = null, bubble: ChatRules.Bubble = this.bubble, language: String = "en-US") =
+        ChatRules.bubbleLabel(code, bubble, language)
 
     // ── The words ─────────────────────────────────────────────────────────
 
@@ -20,7 +20,7 @@ class ChatLabelTest {
         val b = ChatRules.parseConfig("""{"enabled":true,"bubble":{"label":" Chat with us ","labels":{"ES":"Habla con nosotros","de":"  ","fr":3}}}""").bubble
         assertEquals("Chat with us", b.label)
         assertEquals(mapOf("es" to "Habla con nosotros"), b.labels)
-        // An older server, or words switched off.
+        // A server from before the words.
         for (bubble in listOf("""{}""", """{"label":null}""", """{"label":null,"labels":{}}""", """{"label":"","labels":null}""")) {
             val none = ChatRules.parseConfig("""{"enabled":true,"bubble":$bubble}""").bubble
             assertNull(bubble, none.label)
@@ -43,9 +43,9 @@ class ChatLabelTest {
     @Test
     fun theAppsOwnWordsWin() {
         assertEquals("Ask us", label(code = " Ask us ", language = "es"))
-        // "" is no words, whatever the dashboard says; null leaves it to the dashboard.
-        assertNull(label(code = ""))
-        assertNull(label(code = "   "))
+        // Null and an empty text leave it to the dashboard: there is no bubble without words.
+        assertEquals("Chat with us", label(code = ""))
+        assertEquals("Habla con nosotros", label(code = "   ", language = "es"))
         assertEquals("Chat with us", label(code = null))
         assertEquals("Ask us", label(code = "Ask us", bubble = ChatRules.Bubble.STANDARD))
     }
@@ -63,18 +63,6 @@ class ChatLabelTest {
         assertEquals("a".repeat(22) + "👋", ChatRules.cleanLabel("a".repeat(22) + "👋b"))
         assertNull(ChatRules.cleanLabel(null))
         assertNull(ChatRules.cleanLabel(" \n "))
-    }
-
-    @Test
-    fun noWordsOnceTheChatWasOpened() {
-        assertNull(label(opened = true))
-        assertNull(label(hasToken = true))
-        // The app's own words do not bring them back.
-        assertNull(label(code = "Ask us", opened = true))
-        assertNull(label(code = "Ask us", hasToken = true))
-        assertEquals("affiliateo_chat_opened_my-app", ChatRules.openedKey("my-app"))
-        // Not the list of notification taps, which has no app in its name.
-        assertFalse(ChatRules.openedKey("my-app") == ChatRules.OPENED_KEY)
     }
 
     // ── The pill ──────────────────────────────────────────────────────────
@@ -146,7 +134,7 @@ class ChatLabelTest {
         assertEquals(0.5f, ChatRules.turnShare(48, 96f), 0f)
     }
 
-    // ── The badges and their gaps ─────────────────────────────────────────
+    // ── The badges ─────────────────────────────────────────
 
     @Test
     fun theDotShowsBesideTheNumber() {
@@ -155,20 +143,4 @@ class ChatLabelTest {
         assertFalse(ChatRules.showsDot(online = false, hideMode = false))
     }
 
-    @Test
-    fun theHolesAreWhereTheWhiteRingsWere() {
-        val badge = ChatRules.badgeMetrics(56)
-        val (dot, number) = ChatRules.badgeHoles(56f, badge, number = 20f, dot = true)
-        assertEquals(ChatRules.Hole(-2f, -2f, 14f, 14f), dot)
-        assertEquals(8f, dot.radius, 0f)
-        assertEquals(ChatRules.Hole(40f, -4f, 60f, 16f), number)
-        assertEquals(10f, number.radius, 0f)
-        // "9+" is wider: the hole grows to the left.
-        assertEquals(ChatRules.Hole(34f, -4f, 60f, 16f), ChatRules.badgeHoles(56f, badge, number = 26f, dot = false).single())
-        // On a pill they sit at the pill's own corners.
-        val pill = ChatRules.badgeHoles(160f, badge, number = 20f, dot = true)
-        assertEquals(listOf(dot, ChatRules.Hole(144f, -4f, 164f, 16f)), pill)
-        assertEquals(emptyList<ChatRules.Hole>(), ChatRules.badgeHoles(56f, badge, number = null, dot = false))
-        assertEquals(listOf(dot), ChatRules.badgeHoles(56f, badge, number = null, dot = true))
-    }
 }

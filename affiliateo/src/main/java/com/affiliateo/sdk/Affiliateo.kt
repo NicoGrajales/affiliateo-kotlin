@@ -633,16 +633,16 @@ object Affiliateo {
     /**
      * Words on the chat bubble, beside its icon (4.20.0), in your own words
      * and language, over the ones in your dashboard's Live Chat settings: up
-     * to 24 characters. "" for no words (the round bubble); null for the
-     * dashboard's choice, which is also what never calling this gives.
+     * to 24 characters. null or "" for the dashboard's, which is also what
+     * never calling this gives: "Chat with us" in the person's language until
+     * you write your own there.
      *
      * ```kotlin
      * Affiliateo.setChatBubbleLabel(getString(R.string.chat_with_us))
      * ```
      *
-     * The words show until the person first opens the chat on their phone;
-     * from then on the bubble is round, whatever you pass here. Call it any
-     * time, also while the bubble shows.
+     * The words are always on the bubble (4.21.0). Call it any time, also
+     * while the bubble shows.
      */
     fun setChatBubbleLabel(text: String?) = LiveChat.setLabel(text)
 

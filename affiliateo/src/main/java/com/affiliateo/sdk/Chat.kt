@@ -25,7 +25,8 @@ import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -117,9 +118,9 @@ import java.util.Locale
  * onChatBubbleHidden callback hears about it. hideBubble() and forget() never
  * touch that.
  *
- * Since 4.20.0 the bubble can carry words beside its icon ("Chat with us",
- * the owner's or the app's own) until the chat is first opened on this phone,
- * and the chat opens at once: once the bubble has been on screen for 1.5
+ * Since 4.20.0 the bubble carries words beside its icon ("Chat with us", the
+ * owner's or the app's own; always there since 4.21.0), and the chat opens at
+ * once: once the bubble has been on screen for 1.5
  * seconds its page is loaded ahead, off screen (ChatPage), and after a close
  * the page is kept for the next time (ChatPageKeeper says for how long). The
  * same 1.5 seconds count this phone, once, as one that saw the bubble.
@@ -194,7 +195,7 @@ internal object LiveChat {
     private var restorePending = false
 
     // The words on the bubble, and the page loaded ahead (4.20.0).
-    /** The app's own words for the bubble (setChatBubbleLabel), "" for none; null while the code has no say. */
+    /** The app's own words for the bubble (setChatBubbleLabel); null or empty while the code has no say. */
     private var labelCode: String? = null
     /** The chat page there is: loaded ahead, on the chat screen, or kept after it closed. */
     private val pages = ChatPageKeeper<ChatPage> { SystemClock.elapsedRealtime() }
@@ -1229,7 +1230,7 @@ internal object LiveChat {
             bubble.bottomPaddingDp = bottomPaddingDp
             bubble.requestPlace()
         }
-        bubble.setLabel(labelNow(activity, e, style))
+        bubble.setLabel(labelNow(style))
         bubble.bringToFront()
         paintBubble()
         startLive()
@@ -1237,13 +1238,11 @@ internal object LiveChat {
         syncAhead(true)
     }
 
-    /** The words on the bubble right now (4.20.0), or null for the circle. */
-    private fun labelNow(context: Context, e: ChatRules.Env, bubble: ChatRules.Bubble): String? = ChatRules.bubbleLabel(
+    /** The words on the bubble right now (4.20.0). */
+    private fun labelNow(bubble: ChatRules.Bubble): String? = ChatRules.bubbleLabel(
         code = labelCode,
         bubble = bubble,
         languageTag = Locale.getDefault().toLanguageTag(),
-        opened = prefs(context).getBoolean(ChatRules.openedKey(e.appId), false),
-        hasToken = storedToken(context, e.appId) != null,
     )
 
     // ── The wiggle (4.17.0) ────────────────────────────────────────────────
@@ -1432,9 +1431,7 @@ internal object LiveChat {
             // The sheet slides itself up: no window animation on top of it.
             @Suppress("DEPRECATION")
             activity.overridePendingTransition(0, 0)
-            // Opened on this phone (4.20.0): the bubble is the circle from now on.
             // (The notifications go as the screen comes up: chatSeen.)
-            prefs(activity).edit().putBoolean(ChatRules.openedKey(e.appId), true).apply()
         } catch (err: Exception) {
             screenOpen = false
             Log.w(LOG_TAG, "openChat: the chat screen did not open (${err.javaClass.simpleName})")
@@ -1543,7 +1540,7 @@ internal class ChatBubbleView(
     private val insetPx = dp(padDp) + shadowPx
     /** The red number and the green dot, scaled with the circle. */
     private val badge = ChatRules.badgeMetrics(sizeDp)
-    /** Their places and sizes in whole px, for the badges and for the holes they sit in. */
+    /** Their places and sizes in whole px. */
     private val badgePx = ChatRules.BadgeMetrics(
         pillHeight = dp(badge.pillHeight).toFloat(),
         pillFont = badge.pillFont,
@@ -1551,7 +1548,6 @@ internal class ChatBubbleView(
         pillOffset = dp(badge.pillOffset).toFloat(),
         dot = dp(badge.dot).toFloat(),
         dotOffset = dp(badge.dotOffset).toFloat(),
-        border = dp(badge.border).coerceAtLeast(1).toFloat(),
     )
 
     private val pill = TextView(context)
@@ -1625,9 +1621,9 @@ internal class ChatBubbleView(
         isFocusable = true
         contentDescription = words.chat
         // Over whatever the app raised as high as this, as before 4.20.0, but
-        // without Android's own shadow: that one cannot have the gaps around
-        // the red number and the green dot cut out, so BubbleBody draws it.
-        // (Glass was never raised: it carries its edge itself.)
+        // without Android's own shadow, which would show through the glass
+        // number and dot: BubbleBody draws one around the bubble alone.
+        // (Glass was never raised.)
         outlineProvider = null
         if (!glass) elevation = dp(8f).toFloat()
         body = BubbleBody(context, sizeDp, circlePx, insetPx, ChatRules.colorInt(colors.first), ChatRules.colorInt(colors.second), glass, ChatRules.mirrorsPill(language))
@@ -1641,15 +1637,9 @@ internal class ChatBubbleView(
         pill.gravity = Gravity.CENTER
         pill.minWidth = badgePx.pillHeight.toInt()
         pill.includeFontPadding = false
-        // Drawn smaller than its place by what used to be its white ring
-        // (4.20.0); the body has a hole as big as the place.
-        pill.background = InsetDrawable(
-            GradientDrawable().apply {
-                setColor(Color.parseColor("#EF4444"))
-                cornerRadius = badgePx.pillHeight / 2 - badgePx.border
-            },
-            badgePx.border.toInt(),
-        )
+        // Right on the bubble's edge with no ring around it, glass when the
+        // bubble is (4.21.0).
+        pill.background = badgeLook(Color.parseColor("#EF4444"), badgePx.pillHeight / 2)
         // After the background, which brings a padding of its own.
         pill.setPadding(badgePx.pillPadding.toInt(), 0, badgePx.pillPadding.toInt(), 0)
         pill.visibility = GONE
@@ -1663,13 +1653,7 @@ internal class ChatBubbleView(
             },
         )
 
-        dot.background = InsetDrawable(
-            GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#22C55E"))
-            },
-            badgePx.border.toInt(),
-        )
+        dot.background = badgeLook(Color.parseColor("#22C55E"), badgePx.dot / 2)
         dot.visibility = GONE
         addView(
             dot,
@@ -1679,8 +1663,8 @@ internal class ChatBubbleView(
             },
         )
 
-        // Hide mode's red X (4.19.0), over the circle's top-left edge, with a white edge of its own.
-        hideX = HideXView(context, badgePx.border.toInt(), words.hide) { hideNow() }
+        // Hide mode's red X (4.19.0), over the circle's top-left edge.
+        hideX = HideXView(context, words.hide) { hideNow() }
         addView(
             hideX,
             LayoutParams(dp(ChatRules.HIDE_X_DP), dp(ChatRules.HIDE_X_DP), Gravity.TOP or Gravity.LEFT).apply {
@@ -1740,18 +1724,27 @@ internal class ChatBubbleView(
         drawBody()
     }
 
-    /** The circle or the pill, with a hole for each badge that shows. */
+    /** The circle or the pill. */
     private fun drawBody() {
-        val number = if (pill.visibility == VISIBLE) {
-            pill.measure(
-                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
-                MeasureSpec.makeMeasureSpec(badgePx.pillHeight.toInt(), MeasureSpec.EXACTLY),
-            )
-            pill.measuredWidth.toFloat()
-        } else {
-            null
+        body.show(widthPx, label)
+    }
+
+    /**
+     * The red number's or the green dot's look: its color with round ends.
+     * Glass, like the bubble, when the bubble is: see-through, with more of
+     * its color than the bubble keeps so white digits stay easy to read, and
+     * light at the top (Android has no Liquid Glass; this is its glass look).
+     */
+    private fun badgeLook(color: Int, radius: Float): Drawable {
+        val face = GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(if (glass) Color.argb(209, Color.red(color), Color.green(color), Color.blue(color)) else color)
         }
-        body.show(widthPx, label, ChatRules.badgeHoles(widthPx.toFloat(), badgePx, number, dot.visibility == VISIBLE))
+        if (!glass) return face
+        val light = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(Color.argb(90, 255, 255, 255), Color.argb(0, 255, 255, 255))).apply {
+            cornerRadius = radius
+        }
+        return LayerDrawable(arrayOf(face, light))
     }
 
     /** The content's width, in dp; the screen's until the bubble is on one. */
@@ -2153,13 +2146,13 @@ private class HideModeWatch(val original: Window.Callback, var bubble: ChatBubbl
 }
 
 /**
- * Hide mode's red X (4.19.0): a rounded square in the red number's red, with
- * its white edge, and a white cross. TalkBack reads it as a button named with
+ * Hide mode's red X (4.19.0): a rounded square in the red number's red with a
+ * white cross. TalkBack reads it as a button named with
  * the hide words and can press it; a finger's touches go to the bubble, which
  * gives the X a bigger target than the square.
  */
 @SuppressLint("ViewConstructor")
-internal class HideXView(context: Context, borderPx: Int, label: String, private val onPress: () -> Unit) : View(context) {
+internal class HideXView(context: Context, label: String, private val onPress: () -> Unit) : View(context) {
     private val density = context.resources.displayMetrics.density
     private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -2172,7 +2165,6 @@ internal class HideXView(context: Context, borderPx: Int, label: String, private
         background = GradientDrawable().apply {
             setColor(Color.parseColor("#EF4444"))
             cornerRadius = ChatRules.HIDE_X_RADIUS_DP * density
-            setStroke(borderPx, Color.WHITE)
         }
         contentDescription = label
         isClickable = true
@@ -2198,13 +2190,9 @@ internal class HideXView(context: Context, borderPx: Int, label: String, private
  * that circle with the icon and words. Solid: the color, a little lighter at
  * the top left (the website's gradient), over a soft shadow in that color.
  * Glass: see-through, tinted with the color, light at the top like glass,
- * with a fine white edge and no shadow (Android has no Liquid Glass, so this
- * is its glass look).
- *
- * The red number and the green dot sit in holes (4.20.0) where the page
- * behind shows through: their shapes are taken out of everything drawn here,
- * the shadow included. That is why the shadow is drawn here and not by
- * Android, whose own cannot have a hole.
+ * with no edge and no shadow (Android has no Liquid Glass, so this is its
+ * glass look). The shadow is drawn here, around the bubble alone, so none of
+ * it shows through the glass.
  *
  * The view is as big as the bubble's whole box; the circle or pill starts
  * [insetPx] in from its edges, which is also the shadow's room.
@@ -2228,7 +2216,6 @@ internal class BubbleBody(
     private val pill = ChatRules.pillMetrics(sizeDp)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = Color.argb(140, 255, 255, 255) }
     private val icon = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = iconColor }
     private val shade = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         this.color = Color.argb(SHADOW_ALPHA, Color.red(tint), Color.green(tint), Color.blue(tint))
@@ -2243,11 +2230,9 @@ internal class BubbleBody(
     // What it shows now.
     private var widthPx = 0
     private var words: String? = null
-    private var holes: List<ChatRules.Hole> = emptyList()
 
     // How that is drawn, worked out once for each change.
     private var shape = Path()
-    private var rim = Path()
     private var glyph = Path()
     private var shadow: Bitmap? = null
     private var line: CharSequence? = null
@@ -2261,13 +2246,12 @@ internal class BubbleBody(
     /** How wide these words are on the pill, in px. */
     fun measure(words: String): Float = text.measureText(words)
 
-    /** A circle or a pill [widthPx] wide, with these words (null: the circle's icon alone) and these holes (in px from its top-left corner). */
-    fun show(widthPx: Int, words: String?, holes: List<ChatRules.Hole>) {
-        if (widthPx == this.widthPx && words == this.words && holes == this.holes) return
+    /** A circle or a pill [widthPx] wide, with these words (null: the circle's icon alone). */
+    fun show(widthPx: Int, words: String?) {
+        if (widthPx == this.widthPx && words == this.words) return
         val resized = widthPx != this.widthPx
         this.widthPx = widthPx
         this.words = words
-        this.holes = holes
         if (resized) color()
         shape()
         words()
@@ -2295,32 +2279,19 @@ internal class BubbleBody(
         val w = widthPx.toFloat()
         val h = heightPx.toFloat()
         val whole = Path().apply { addRoundRect(0f, 0f, w, h, h / 2, h / 2, Path.Direction.CW) }
-        val cuts = holes.map { Path().apply { addRoundRect(it.left, it.top, it.right, it.bottom, it.radius, it.radius, Path.Direction.CW) } }
-        shape = Path(whole).cut(cuts)
+        shape = whole
         glyph = if (words == null) {
             speechBubble(h * 0.2f, h * 0.2f, h * 0.6f)
         } else {
             val box = pill.icon * perDp
             val left = pill.leading * perDp
             speechBubble(if (mirrored) w - left - box else left, (h - box) / 2, box)
-        }.cut(cuts)
-        if (glass) {
-            // A fine line along the inside of the edge, the gaps' edges too.
-            val line = Paint().apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2 * perDp
-            }
-            rim = Path().also { line.getFillPath(shape, it) }
-            rim.op(shape, Path.Op.INTERSECT)
-        } else {
-            shadow = shadowOf(whole, cuts)
         }
+        shadow = if (glass) null else shadowOf(whole)
     }
 
-    private fun Path.cut(cuts: List<Path>): Path = apply { cuts.forEach { op(it, Path.Op.DIFFERENCE) } }
-
-    /** The shadow of the whole bubble as a picture the size of this view, without the parts where the page shows through. */
-    private fun shadowOf(whole: Path, cuts: List<Path>): Bitmap {
+    /** The shadow of the whole bubble as a picture the size of this view, without the part under the bubble itself. */
+    private fun shadowOf(whole: Path): Bitmap {
         val picture = Bitmap.createBitmap(widthPx + 2 * insetPx, heightPx + 2 * insetPx, Bitmap.Config.ALPHA_8)
         val canvas = Canvas(picture)
         canvas.translate(insetPx.toFloat(), insetPx.toFloat())
@@ -2330,7 +2301,7 @@ internal class BubbleBody(
         canvas.drawPath(whole, blur)
         canvas.restore()
         val clear = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
-        cuts.forEach { canvas.drawPath(it, clear) }
+        canvas.drawPath(whole, clear)
         return picture
     }
 
@@ -2357,10 +2328,7 @@ internal class BubbleBody(
         canvas.save()
         canvas.translate(insetPx.toFloat(), insetPx.toFloat())
         canvas.drawPath(shape, fill)
-        if (glass) {
-            canvas.drawPath(shape, shine)
-            canvas.drawPath(rim, edge)
-        }
+        if (glass) canvas.drawPath(shape, shine)
         canvas.drawPath(glyph, icon)
         line?.let { canvas.drawText(it, 0, it.length, lineX, lineY, text) }
         canvas.restore()

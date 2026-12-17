@@ -91,7 +91,7 @@ internal object ChatRules {
         val iconColor: String = "#ffffff",
         /** Seconds between the bubble's wiggles (4.17.0); 0 is off, and so is a config without the field. */
         val wiggleSeconds: Int = 0,
-        /** The words beside the icon until the chat is first opened (4.20.0), and the owner's versions by language; null and empty while they have none, and from a server without the fields. */
+        /** The words beside the icon (4.20.0), always there since 4.21.0, and the versions by language; null and empty only from a server without the fields. */
         val label: String? = null,
         val labels: Map<String, String> = emptyMap(),
     ) {
@@ -265,7 +265,7 @@ internal object ChatRules {
         return (0xFF000000 or hex.substring(1).toLong(16)).toInt()
     }
 
-    /** The red number and the green dot for a circle of `size` dp, scaled from the 56 dp bubble's (the website's badgeMetrics; the same numbers). */
+    /** The red number and the green dot for a circle of `size` dp, scaled from the 56 dp bubble's (the website's badgeMetrics; the same numbers). Each sits right on the bubble's round edge, with no ring and no gap around it (4.21.0). */
     data class BadgeMetrics(
         val pillHeight: Float,
         val pillFont: Float,
@@ -273,20 +273,18 @@ internal object ChatRules {
         val pillOffset: Float,
         val dot: Float,
         val dotOffset: Float,
-        val border: Float,
     )
 
     fun badgeMetrics(size: Int): BadgeMetrics {
         val s = size / 56.0
         fun round(v: Double) = Math.round(v).toFloat()
         return BadgeMetrics(
-            pillHeight = round(20 * s),
-            pillFont = Math.round(11 * s * 2) / 2f,
-            pillPadding = round(5 * s),
+            pillHeight = round(24 * s),
+            pillFont = Math.round(14 * s * 2) / 2f,
+            pillPadding = round(7 * s),
             pillOffset = round(4 * s),
-            dot = round(16 * s),
-            dotOffset = round(2 * s),
-            border = if (s < 1) 1.5f else 2f,
+            dot = round(18 * s),
+            dotOffset = round(s),
         )
     }
 
@@ -861,14 +859,11 @@ internal object ChatRules {
     //
     // The same rules and numbers in every SDK that draws the bubble and on
     // the website (KEEP IN STEP). With words the bubble is a pill: as high as
-    // the circle, the icon, then the words. They show until the chat is first
-    // opened on this phone; from then on it is the circle.
+    // the circle, the icon, then the words. They are always there (4.21.0;
+    // until then they went once the chat was first opened on the phone).
 
     /** The longest the words on the bubble are, in characters. */
     const val LABEL_MAX = 24
-
-    /** Kept once the chat was opened on this phone, beside the bubble's place: the bubble has no words from then on. It belongs to the phone, so a sign-out leaves it alone. */
-    fun openedKey(appId: String) = "affiliateo_chat_opened_$appId"
 
     /** Words as they go on the bubble: on one line, trimmed, at most [LABEL_MAX] characters (never half an emoji); null when nothing is left. */
     fun cleanLabel(text: String?): String? {
@@ -879,17 +874,13 @@ internal object ChatRules {
     }
 
     /**
-     * The words on the bubble, or null for the circle: the app's own
-     * ([code], setChatBubbleLabel: null while it has no say, "" for none),
-     * else the owner's in this language, else the owner's main ones. None
-     * once the chat was opened on this phone ([opened]), which a phone that
-     * holds a thread's key ([hasToken]) has done.
+     * The words on the bubble: the app's own ([code], setChatBubbleLabel:
+     * null or empty while it has no say), else the owner's in this language,
+     * else the owner's main ones. Null (the circle) only from a server from
+     * before the words.
      */
-    fun bubbleLabel(code: String?, bubble: Bubble, languageTag: String, opened: Boolean, hasToken: Boolean): String? = when {
-        opened || hasToken -> null
-        code != null -> cleanLabel(code)
-        else -> cleanLabel(bubble.labels[languageTag.lowercase().take(2)]) ?: cleanLabel(bubble.label)
-    }
+    fun bubbleLabel(code: String?, bubble: Bubble, languageTag: String): String? =
+        cleanLabel(code) ?: cleanLabel(bubble.labels[languageTag.lowercase().take(2)]) ?: cleanLabel(bubble.label)
 
     /** Whether the pill is mirrored, its icon on the right: Arabic. */
     fun mirrorsPill(languageTag: String): Boolean = languageTag.lowercase().take(2) == "ar"
@@ -929,28 +920,6 @@ internal object ChatRules {
 
     /** Whether the green dot shows: while someone is online, beside the red number too, but not in hide mode, where the red X takes its corner. */
     fun showsDot(online: Boolean, hideMode: Boolean): Boolean = online && !hideMode
-
-    /** A hole in the bubble, from its body's top-left corner; its ends are round (a square one is a circle). */
-    data class Hole(val left: Float, val top: Float, val right: Float, val bottom: Float) {
-        val radius: Float get() = (bottom - top) / 2
-    }
-
-    /**
-     * The holes in a bubble [width] wide, where the page behind shows
-     * through: each as big as the badge used to be with its white ring, so
-     * the badge, drawn smaller by the ring's width, sits in a see-through
-     * gap. The dot is at the top left, the number ([number] wide with its
-     * gap, null for none) at the top right. Any unit, the same for all.
-     */
-    fun badgeHoles(width: Float, badge: BadgeMetrics, number: Float?, dot: Boolean): List<Hole> {
-        val holes = mutableListOf<Hole>()
-        if (dot) holes.add(Hole(-badge.dotOffset, -badge.dotOffset, badge.dot - badge.dotOffset, badge.dot - badge.dotOffset))
-        if (number != null) {
-            val right = width + badge.pillOffset
-            holes.add(Hole(right - number, -badge.pillOffset, right, badge.pillHeight - badge.pillOffset))
-        }
-        return holes
-    }
 
     // ── The chat page, loaded ahead and kept (4.20.0) ─────────────────────
 

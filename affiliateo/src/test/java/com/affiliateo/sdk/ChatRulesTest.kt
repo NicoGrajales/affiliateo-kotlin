@@ -401,9 +401,9 @@ class ChatRulesTest {
         // A server from before the phone size: both are size_points.
         assertEquals(64, ChatRules.parseConfig("""{"enabled":true,"bubble":{"size":"large","size_points":64}}""").bubble.sizePhone)
         // The website's pinned numbers (bubble-options.test.ts).
-        assertEquals(ChatRules.BadgeMetrics(20f, 11f, 5f, 4f, 16f, 2f, 2f), ChatRules.badgeMetrics(56))
-        assertEquals(ChatRules.BadgeMetrics(17f, 9.5f, 4f, 3f, 14f, 2f, 1.5f), ChatRules.badgeMetrics(48))
-        assertEquals(ChatRules.BadgeMetrics(23f, 12.5f, 6f, 5f, 18f, 2f, 2f), ChatRules.badgeMetrics(64))
+        assertEquals(ChatRules.BadgeMetrics(24f, 14f, 7f, 4f, 18f, 1f), ChatRules.badgeMetrics(56))
+        assertEquals(ChatRules.BadgeMetrics(21f, 12f, 6f, 3f, 15f, 1f), ChatRules.badgeMetrics(48))
+        assertEquals(ChatRules.BadgeMetrics(27f, 16f, 8f, 5f, 21f, 1f), ChatRules.badgeMetrics(64))
     }
 
     // ── 4.15.2 ────────────────────────────────────────────────────────────

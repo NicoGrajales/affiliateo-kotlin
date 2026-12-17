@@ -10,6 +10,13 @@ plugins {
     id("maven-publish")
 }
 
+// 4.21.0: the words stay on the chat bubble: "Chat with us", in the person's
+//         language or in the owner's own words, also once the chat was opened.
+//         4.20.0 took them off then, and the bubble was a plain circle again.
+//         setChatBubbleLabel("") follows the dashboard, as null does: there is
+//         no bubble without words any more. The red number and the green dot
+//         are bigger and sit right on the edge, with no ring and no gap; on a
+//         glass bubble they are glass too, and the bubble has no white edge.
 // 4.20.0: Live Chat: words on the bubble, and a chat that opens at once.
 //         Words ("Chat with us", from the dashboard, or the app's own with
 //         setChatBubbleLabel) make the circle a pill until the chat is first
@@ -226,7 +233,7 @@ plugins {
 // install (Meta / TikTok / Google Ads) gets its source labelled server-side
 // with zero merchant work. Additive, no API changes.
 // 3.0.0: event queue + reset/optOut/optIn/flush + Compose helper.
-version = "4.20.0"
+version = "4.21.0"
 
 android {
     namespace = "com.affiliateo.sdk"
