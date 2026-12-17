@@ -10,6 +10,7 @@ plugins {
     id("maven-publish")
 }
 
+// 4.21.1: the red X that hides the bubble (hold it) is a circle, not a rounded square.
 // 4.21.0: the words stay on the chat bubble: "Chat with us", in the person's
 //         language or in the owner's own words, also once the chat was opened.
 //         4.20.0 took them off then, and the bubble was a plain circle again.
@@ -233,7 +234,7 @@ plugins {
 // install (Meta / TikTok / Google Ads) gets its source labelled server-side
 // with zero merchant work. Additive, no API changes.
 // 3.0.0: event queue + reset/optOut/optIn/flush + Compose helper.
-version = "4.21.0"
+version = "4.21.1"
 
 android {
     namespace = "com.affiliateo.sdk"

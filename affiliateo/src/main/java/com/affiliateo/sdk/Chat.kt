@@ -2146,7 +2146,7 @@ private class HideModeWatch(val original: Window.Callback, var bubble: ChatBubbl
 }
 
 /**
- * Hide mode's red X (4.19.0): a rounded square in the red number's red with a
+ * Hide mode's red X (4.19.0): a circle (4.21.1) in the red number's red with a
  * white cross. TalkBack reads it as a button named with
  * the hide words and can press it; a finger's touches go to the bubble, which
  * gives the X a bigger target than the square.

@@ -17,7 +17,7 @@ class ChatHideTest {
         assertEquals(2.5f, ChatRules.JIGGLE_DEGREES, 0f)
         assertEquals(130L, ChatRules.JIGGLE_SWING_MS)
         assertEquals(18f, ChatRules.HIDE_X_DP, 0f)
-        assertEquals(6f, ChatRules.HIDE_X_RADIUS_DP, 0f)
+        assertEquals(ChatRules.HIDE_X_DP / 2f, ChatRules.HIDE_X_RADIUS_DP, 0f)
         assertEquals(3f, ChatRules.HIDE_X_OUTSET_DP, 0f)
         assertEquals(36f, ChatRules.HIDE_X_TARGET_DP, 0f)
     }

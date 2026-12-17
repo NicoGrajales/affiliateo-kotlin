@@ -790,10 +790,10 @@ internal object ChatRules {
     const val JIGGLE_DEGREES = 2.5f
     /** How long one swing of the jiggle takes, in milliseconds, back and forth, easing in and out. */
     const val JIGGLE_SWING_MS = 130L
-    /** The red X: a rounded square this many dp on a side. */
+    /** The red X: a circle (4.21.1; a rounded square before) this many dp across. */
     const val HIDE_X_DP = 18f
-    /** The red X's corner radius, in dp. */
-    const val HIDE_X_RADIUS_DP = 6f
+    /** The red X's corner radius, in dp: half its side, so it is round. */
+    const val HIDE_X_RADIUS_DP = 9f
     /** How far the red X's top-left corner sits out from the circle's top-left corner, in dp, so it hangs over the circle's edge. */
     const val HIDE_X_OUTSET_DP = 3f
     /** The red X's touch target, in dp on a side, as far as the bubble's box reaches. */
