@@ -54,6 +54,17 @@ internal object ChatRules {
         val greeting: String? = null,
         val greetings: Map<String, String> = emptyMap(),
     ) {
+        /**
+         * The whole answer as the server gave it, without who is online
+         * ([configFingerprint], 4.20.0): a chat page kept for the next open
+         * is used only while this is the same. Not part of what makes two
+         * configs equal.
+         */
+        var fingerprint: String = ""
+            private set
+
+        fun withFingerprint(value: String): Config = apply { fingerprint = value }
+
         companion object {
             val OFF = Config(enabled = false, showBubble = false, online = false)
         }
@@ -80,6 +91,9 @@ internal object ChatRules {
         val iconColor: String = "#ffffff",
         /** Seconds between the bubble's wiggles (4.17.0); 0 is off, and so is a config without the field. */
         val wiggleSeconds: Int = 0,
+        /** The words beside the icon until the chat is first opened (4.20.0), and the owner's versions by language; null and empty while they have none, and from a server without the fields. */
+        val label: String? = null,
+        val labels: Map<String, String> = emptyMap(),
     ) {
         companion object {
             val STANDARD = Bubble()
@@ -152,8 +166,23 @@ internal object ChatRules {
             bubble = parseBubble(json.optJSONObject("bubble")),
             appName = textOf(json.optJSONObject("app"), "name"),
             greeting = textOf(json, "greeting"),
-            greetings = parseGreetings(json.optJSONObject("greetings")),
-        )
+            greetings = byLanguage(json.optJSONObject("greetings")),
+        ).withFingerprint(configFingerprint(json))
+    }
+
+    /**
+     * The config as one text that is the same for the same answer, whatever
+     * order its fields come in, without who is online and whether the bubble
+     * shows (4.20.0): neither changes the chat page.
+     */
+    fun configFingerprint(json: JSONObject): String = stable(json, skip = setOf("online", "show_bubble"))
+
+    private fun stable(value: Any?, skip: Set<String> = emptySet()): String = when (value) {
+        is JSONObject -> value.keys().asSequence().filter { it !in skip }.sorted()
+            .joinToString(",", "{", "}") { JSONObject.quote(it) + ":" + stable(value.opt(it)) }
+        is org.json.JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { stable(value.opt(it)) }
+        is String -> JSONObject.quote(value)
+        else -> value.toString()
     }
 
     /** A text field that is there and not empty (a JSON null reads as nothing, never as the word "null"). */
@@ -162,8 +191,8 @@ internal object ChatRules {
         return (json.opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    /** The greeting's versions by language, as the config carries them: {"es":"Hola","de":"Hallo"}. */
-    private fun parseGreetings(json: JSONObject?): Map<String, String> {
+    /** A text's versions by language, as the config carries them: {"es":"Hola","de":"Hallo"}. */
+    private fun byLanguage(json: JSONObject?): Map<String, String> {
         if (json == null) return emptyMap()
         val out = LinkedHashMap<String, String>()
         for (key in json.keys()) textOf(json, key)?.let { out[key.lowercase()] = it }
@@ -185,7 +214,11 @@ internal object ChatRules {
         val style = if (b.optString("style") == "glass") "glass" else "standard"
         val color = b.optString("color").takeIf { HEX.matches(it) } ?: "#1754d8"
         val iconColor = b.optString("icon_color").takeIf { HEX.matches(it) } ?: "#ffffff"
-        return Bubble(position, size, mode, rules, greetingId, phone, style, color, iconColor, wiggleSeconds(b.optInt("wiggle_seconds", 0)))
+        return Bubble(
+            position, size, mode, rules, greetingId, phone, style, color, iconColor, wiggleSeconds(b.optInt("wiggle_seconds", 0)),
+            label = textOf(b, "label"),
+            labels = byLanguage(b.optJSONObject("labels")),
+        )
     }
 
     private val HEX = Regex("^#[0-9a-fA-F]{6}$")
@@ -403,9 +436,11 @@ internal object ChatRules {
      * The chat page for this app. The ids are left out while the person has
      * opted out of tracking; the token goes in only when there is one.
      * Without one, fresh=1 tells the page to drop a token it kept itself (the
-     * last person's, after a sign-out) and start a new thread.
+     * last person's, after a sign-out) and start a new thread. [warm] (warm=1,
+     * 4.20.0): the page is loaded ahead, off screen, so it counts as not seen
+     * until the SDK says it is on screen (hostOpenScript).
      */
-    fun chatUrl(env: Env, token: String?, platform: String, language: String, theme: String?, sendColor: String? = null, placeholder: String? = null): String {
+    fun chatUrl(env: Env, token: String?, platform: String, language: String, theme: String?, sendColor: String? = null, placeholder: String? = null, warm: Boolean = false): String {
         // sheet=1: the page slides up as a sheet (4.15.0) and keeps room at its top.
         val fragment = mutableListOf("p=$platform", "close=1", "sheet=1")
         fun add(key: String, value: String?) {
@@ -422,6 +457,7 @@ internal object ChatRules {
         if (sendColor != null) add("sc", sendColor)
         // The message box text the app's own code set, in its own language.
         if (placeholder != null) add("ph", placeholder)
+        if (warm) fragment.add("warm=1")
         return "${base(env.apiUrl)}/embed/chat/${encode(env.appId)}?lang=${encode(language)}#${fragment.joinToString("&")}"
     }
 
@@ -819,6 +855,212 @@ internal object ChatRules {
         val middle = hideXOrigin(padDp) + HIDE_X_DP / 2
         val half = HIDE_X_TARGET_DP / 2
         return Math.abs(x - middle) <= half && Math.abs(y - middle) <= half
+    }
+
+    // ── Words on the bubble (4.20.0) ──────────────────────────────────────
+    //
+    // The same rules and numbers in every SDK that draws the bubble and on
+    // the website (KEEP IN STEP). With words the bubble is a pill: as high as
+    // the circle, the icon, then the words. They show until the chat is first
+    // opened on this phone; from then on it is the circle.
+
+    /** The longest the words on the bubble are, in characters. */
+    const val LABEL_MAX = 24
+
+    /** Kept once the chat was opened on this phone, beside the bubble's place: the bubble has no words from then on. It belongs to the phone, so a sign-out leaves it alone. */
+    fun openedKey(appId: String) = "affiliateo_chat_opened_$appId"
+
+    /** Words as they go on the bubble: on one line, trimmed, at most [LABEL_MAX] characters (never half an emoji); null when nothing is left. */
+    fun cleanLabel(text: String?): String? {
+        val clean = (text ?: "").trim().replace(Regex("\\s+"), " ")
+        if (clean.length <= LABEL_MAX) return clean.ifEmpty { null }
+        val end = if (Character.isHighSurrogate(clean[LABEL_MAX - 1])) LABEL_MAX - 1 else LABEL_MAX
+        return clean.substring(0, end).trimEnd()
+    }
+
+    /**
+     * The words on the bubble, or null for the circle: the app's own
+     * ([code], setChatBubbleLabel: null while it has no say, "" for none),
+     * else the owner's in this language, else the owner's main ones. None
+     * once the chat was opened on this phone ([opened]), which a phone that
+     * holds a thread's key ([hasToken]) has done.
+     */
+    fun bubbleLabel(code: String?, bubble: Bubble, languageTag: String, opened: Boolean, hasToken: Boolean): String? = when {
+        opened || hasToken -> null
+        code != null -> cleanLabel(code)
+        else -> cleanLabel(bubble.labels[languageTag.lowercase().take(2)]) ?: cleanLabel(bubble.label)
+    }
+
+    /** Whether the pill is mirrored, its icon on the right: Arabic. */
+    fun mirrorsPill(languageTag: String): Boolean = languageTag.lowercase().take(2) == "ar"
+
+    /** A pill's parts for a circle of `size` dp, in dp: the icon's box, the room before it, the gap to the words, their font size, and the room after them. */
+    data class PillMetrics(val icon: Float, val leading: Float, val gap: Float, val font: Float, val trailing: Float) {
+        /** The pill without its words. */
+        val around: Float get() = leading + icon + gap + trailing
+    }
+
+    fun pillMetrics(size: Int) = PillMetrics(icon = 0.46f * size, leading = 0.29f * size, gap = 0.14f * size, font = 0.2857f * size, trailing = 0.36f * size)
+
+    /** How wide the bubble is, in dp, with words [words] dp wide, never wider than [room] (longer words end in an ellipsis). */
+    fun pillWidth(size: Int, words: Float, room: Float): Float = minOf(pillMetrics(size).around + words, room).coerceAtLeast(size.toFloat())
+
+    /** Whether something [width] wide, [right] from the window's right edge, has its middle in the right half of a window [window] wide. */
+    private fun onRightHalf(right: Float, width: Float, window: Float): Boolean = right + width / 2 <= window / 2
+
+    /**
+     * Where a pill hangs, as its distance from the window's right edge: on
+     * the circle whose place is kept ([circleRight] from that edge). In the
+     * right half of the window it grows to the left from the circle's right
+     * edge, else to the right from its left edge. For the circle itself
+     * ([width] = [size]) it is where the circle is.
+     */
+    fun pillRight(circleRight: Float, size: Int, width: Float, window: Float): Float =
+        if (onRightHalf(circleRight, size.toFloat(), window)) circleRight else circleRight + size - width
+
+    /** The way back, for a pill let go [pillRight] from the right edge: the side goes by the pill's middle, and the circle on that side is what is kept. */
+    fun circleRight(pillRight: Float, size: Int, width: Float, window: Float): Float =
+        if (onRightHalf(pillRight, width, window)) pillRight else pillRight + width - size
+
+    /** How much of a wiggle's or the jiggle's turn the bubble takes: all of it as the circle, less as a pill, whose ends would swing too far. */
+    fun turnShare(size: Int, width: Float): Float = if (width > size) size / width else 1f
+
+    // ── The green dot and the red number (4.20.0) ─────────────────────────
+
+    /** Whether the green dot shows: while someone is online, beside the red number too, but not in hide mode, where the red X takes its corner. */
+    fun showsDot(online: Boolean, hideMode: Boolean): Boolean = online && !hideMode
+
+    /** A hole in the bubble, from its body's top-left corner; its ends are round (a square one is a circle). */
+    data class Hole(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+        val radius: Float get() = (bottom - top) / 2
+    }
+
+    /**
+     * The holes in a bubble [width] wide, where the page behind shows
+     * through: each as big as the badge used to be with its white ring, so
+     * the badge, drawn smaller by the ring's width, sits in a see-through
+     * gap. The dot is at the top left, the number ([number] wide with its
+     * gap, null for none) at the top right. Any unit, the same for all.
+     */
+    fun badgeHoles(width: Float, badge: BadgeMetrics, number: Float?, dot: Boolean): List<Hole> {
+        val holes = mutableListOf<Hole>()
+        if (dot) holes.add(Hole(-badge.dotOffset, -badge.dotOffset, badge.dot - badge.dotOffset, badge.dot - badge.dotOffset))
+        if (number != null) {
+            val right = width + badge.pillOffset
+            holes.add(Hole(right - number, -badge.pillOffset, right, badge.pillHeight - badge.pillOffset))
+        }
+        return holes
+    }
+
+    // ── The chat page, loaded ahead and kept (4.20.0) ─────────────────────
+
+    /** How long the bubble is on screen, with the app in front, before the chat page is loaded ahead and the bubble counts as seen. */
+    const val BUBBLE_SEEN_MS = 1500L
+    /** A kept page older than this when it is wanted is thrown away. */
+    const val PAGE_MAX_AGE_MS = 30 * 60_000L
+    /** While the chat is on screen and its page did not load, it is tried again every so often. */
+    const val PAGE_RETRY_MS = 3000L
+    /** After a page loaded ahead went wrong (no network, its process ended, the phone short of memory), no new one is loaded ahead for this long. */
+    const val PAGE_HOLD_MS = 60_000L
+
+    /**
+     * Everything a chat page is made with. One made ahead, or kept after a
+     * close, is used only while all of it is still the same; [token] is the
+     * key it was opened with, or the one it has handed over since.
+     */
+    data class PageKey(
+        val apiUrl: String,
+        val appId: String,
+        val userId: String?,
+        val visitorId: String?,
+        val deviceId: String?,
+        /** ChatSignOuts.current when it was made. */
+        val signOuts: Int,
+        val theme: String,
+        val language: String,
+        val sendColor: String?,
+        val placeholder: String?,
+        val token: String?,
+        /** Config.fingerprint: the owner's words and colors. */
+        val config: String,
+    )
+
+    /** What a page opened now is made with. The ids stay out while the person has opted out, as in [chatUrl]. */
+    fun pageKey(env: Env, signOuts: Int, token: String?, theme: String, language: String, sendColor: String?, placeholder: String?, config: Config?) = PageKey(
+        apiUrl = env.apiUrl,
+        appId = env.appId,
+        userId = env.userId.takeIf { !env.optedOut },
+        visitorId = env.visitorId.takeIf { !env.optedOut },
+        deviceId = env.deviceId.takeIf { !env.optedOut },
+        signOuts = signOuts,
+        theme = theme,
+        language = language,
+        sendColor = sendColor,
+        placeholder = placeholder,
+        token = token,
+        config = config?.fingerprint ?: "",
+    )
+
+    /** The address of the page a key stands for. */
+    fun pageUrl(key: PageKey, warm: Boolean): String = chatUrl(
+        env = Env(key.appId, key.apiUrl, key.deviceId, key.visitorId, key.userId, optedOut = false, debug = false),
+        token = key.token,
+        platform = "android",
+        language = key.language,
+        theme = key.theme,
+        sendColor = key.sendColor,
+        placeholder = key.placeholder,
+        warm = warm,
+    )
+
+    /** Whether a page made with [made] [ageMs] ago can be shown for one wanted now: nothing changed, and not older than [PAGE_MAX_AGE_MS]. */
+    fun keepsPage(made: PageKey?, wanted: PageKey, ageMs: Long): Boolean = made == wanted && ageMs <= PAGE_MAX_AGE_MS
+
+    /** Whether a page whose chat just closed is kept for the next open: one we know how it was made ([made]), that loaded or still may ([failed]), nobody signed out since, and the chat is still on. */
+    fun keepsAfterClose(made: PageKey?, signOuts: Int, failed: Boolean, chatOn: Boolean): Boolean =
+        made != null && made.signOuts == signOuts && !failed && chatOn
+
+    /** Whether the page may be loaded ahead now: the chat is on and closed, the app in front, and neither while the phone saves power nor while the person has opted out. */
+    fun loadsAhead(config: Config?, chatOpen: Boolean, appInFront: Boolean, powerSave: Boolean, optedOut: Boolean): Boolean =
+        config?.enabled == true && !chatOpen && appInFront && !powerSave && !optedOut
+
+    /**
+     * What Android's onTrimMemory levels mean for a kept page: thrown away
+     * when the phone runs low while the app is in front (RUNNING_LOW and
+     * RUNNING_CRITICAL) and once the app is far enough in the background to
+     * be ended (BACKGROUND and up); not merely because the app left the
+     * screen (UI_HIDDEN).
+     */
+    fun isMemoryWarning(level: Int): Boolean = level in 10..19 || level >= 40
+
+    /** Whether openChat() opens at once, without asking the server first: a config that says the chat is on is already here. */
+    fun opensAtOnce(config: Config?): Boolean = config?.enabled == true
+
+    /** Whether the server's status for the chat page means it did not load, so it is tried again: busy or broken. Any other page it sends (a check before the chat page, "not found") is shown as it is. */
+    fun pageFailed(status: Int): Boolean = status >= 500 || status == 408 || status == 429
+
+    /** What the SDK runs in the chat page when the chat is on screen, or closed with the page kept. The page's own words (live-chat-window.tsx): KEEP IN STEP. */
+    fun hostOpenScript(open: Boolean): String =
+        "window.__affiliateoChatOpen=$open;window.dispatchEvent(new Event('affiliateo-chat-host'))"
+
+    // ── Who sees the bubble (4.20.0) ──────────────────────────────────────
+
+    /** Kept once the server has counted this phone as having seen the bubble. */
+    fun seenKey(appId: String) = "affiliateo_chat_seen_$appId"
+
+    /** Whether the bubble's "seen" goes out now: once per phone and app ([counted]), once per launch ([tried]: the next launch tries again), never while the person has opted out. */
+    fun countsSeen(counted: Boolean, tried: Boolean, optedOut: Boolean): Boolean = !counted && !tried && !optedOut
+
+    /** What counts this phone (POST /api/live-chat/reach): the same device id the chat page carries. Null without one, or while opted out. */
+    fun reachBody(env: Env): JSONObject? {
+        if (env.optedOut) return null
+        val person = env.deviceId?.takeIf { it.isNotEmpty() } ?: return null
+        return JSONObject()
+            .put("app", env.appId)
+            .put("step", "seen")
+            .put("person", person)
+            .put("visitor_id", env.visitorId?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            .put("platform", "android")
     }
 
     // ── Notifications (4.17.0) ────────────────────────────────────────────

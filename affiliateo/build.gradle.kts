@@ -10,6 +10,25 @@ plugins {
     id("maven-publish")
 }
 
+// 4.20.0: Live Chat: words on the bubble, and a chat that opens at once.
+//         Words ("Chat with us", from the dashboard, or the app's own with
+//         setChatBubbleLabel) make the circle a pill until the chat is first
+//         opened on this phone (affiliateo_chat_opened_<appId>). The green dot
+//         now shows beside the red number, and both sit in a see-through gap
+//         where their white rings were; the bubble draws its own shadow,
+//         because Android's cannot have a hole. The chat page is loaded ahead,
+//         off screen, once the bubble has been on screen for 1.5 s (not in
+//         battery saver or opted out), and kept after the chat closes for the
+//         next open; thrown away after a sign-out, when anything it was made
+//         with changed, at 30 minutes, when memory runs short, or when its
+//         load or its process fails (ChatPageKeeper.kt, ChatPage.kt).
+//         openChat() no longer waits for the network once the phone knows the
+//         chat is on, and a spinner shows until the page is ready. Each phone
+//         is counted once as one that saw the bubble (POST
+//         /api/live-chat/reach). A bubble in an app laid out right to left
+//         now starts in the corner the owner chose, not the opposite one.
+//         And the chat draws behind the phone's bars: no black strips over and
+//         under it.
 // 4.19.0: hold to hide the Live Chat bubble. A finger kept still on the
 //         bubble for 1 s (Android's touch slop) starts hide mode, with one
 //         haptic tick: the bubble jiggles 2.5 degrees each way (130 ms a
@@ -207,7 +226,7 @@ plugins {
 // install (Meta / TikTok / Google Ads) gets its source labelled server-side
 // with zero merchant work. Additive, no API changes.
 // 3.0.0: event queue + reset/optOut/optIn/flush + Compose helper.
-version = "4.19.0"
+version = "4.20.0"
 
 android {
     namespace = "com.affiliateo.sdk"

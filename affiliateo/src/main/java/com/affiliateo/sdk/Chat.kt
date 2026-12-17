@@ -7,19 +7,34 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Outline
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -28,7 +43,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
 import android.view.Window
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
@@ -102,6 +116,13 @@ import java.util.Locale
  * calls restore() (its own "Chat bubble" switch turned back on). The app's
  * onChatBubbleHidden callback hears about it. hideBubble() and forget() never
  * touch that.
+ *
+ * Since 4.20.0 the bubble can carry words beside its icon ("Chat with us",
+ * the owner's or the app's own) until the chat is first opened on this phone,
+ * and the chat opens at once: once the bubble has been on screen for 1.5
+ * seconds its page is loaded ahead, off screen (ChatPage), and after a close
+ * the page is kept for the next time (ChatPageKeeper says for how long). The
+ * same 1.5 seconds count this phone, once, as one that saw the bubble.
  */
 internal object LiveChat {
     private const val LOG_TAG = "Affiliateo"
@@ -172,6 +193,20 @@ internal object LiveChat {
     /** restore() was called before configure(): the person's hide is forgotten there. */
     private var restorePending = false
 
+    // The words on the bubble, and the page loaded ahead (4.20.0).
+    /** The app's own words for the bubble (setChatBubbleLabel), "" for none; null while the code has no say. */
+    private var labelCode: String? = null
+    /** The chat page there is: loaded ahead, on the chat screen, or kept after it closed. */
+    private val pages = ChatPageKeeper<ChatPage> { SystemClock.elapsedRealtime() }
+    /** What the chat being opened is made with, for the chat screen when no page is waiting. */
+    private var openKey: ChatRules.PageKey? = null
+    /** The bubble's 1.5 seconds on screen are running. */
+    private var seenWaiting = false
+    /** No page is loaded ahead before this (SystemClock.elapsedRealtime): the last one went wrong. */
+    private var noPageBefore = 0L
+    /** This launch's "seen" was sent, whatever came of it. */
+    private var seenTried = false
+
     // Notifications (4.17.0).
     /** The push token the app handed over this launch (setChatPushToken). */
     private var pushToken: String? = null
@@ -222,6 +257,7 @@ internal object LiveChat {
                 if (startedCount == 0) {
                     stopLive()
                     syncWiggle(false)
+                    syncAhead(false)
                     syncAppChannel()
                 }
             }
@@ -243,6 +279,18 @@ internal object LiveChat {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
+        })
+        app.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (ChatRules.isMemoryWarning(level)) onMain { memoryShort() }
+            }
+
+            override fun onLowMemory() = onMain { memoryShort() }
+
+            // Dark or light, or another language, with the same screen: a page made for the old one goes.
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                main.post { recheckAhead() }
+            }
         })
         // A restoreChatBubble() made before configure() (4.19.0): the person's
         // hide is forgotten now, before the showChatBubble() below looks at it.
@@ -281,23 +329,29 @@ internal object LiveChat {
         wantsBubble = true
         // At once from the last answer this phone kept, then checked with the
         // server (turned off there, it goes away again).
-        val ctx = Affiliateo.chatContext()
-        if (config == null && ctx != null) {
-            prefs(ctx).getString(ChatRules.configKey(e.appId), null)?.let { saved ->
-                val answer = ChatRules.parseConfig(saved)
-                if (answer.enabled) {
-                    config = answer
-                    // The greeting's red 1 comes with it (4.17.0): the kept answer says whether it counts.
-                    noteGreeting(answer, e)
-                    placeBubble()
-                }
-            }
-        }
+        if (config == null && recallConfig(e) != null) placeBubble()
         scope.launch {
             refreshConfig(force = configCheckedAt == 0L)
             placeBubble()
             refreshUnread(force = true)
         }
+    }
+
+    /**
+     * The config this phone already has: this launch's, else the last answer
+     * it kept, when that one says the chat is on. Null when only the server
+     * can say.
+     */
+    private fun recallConfig(e: ChatRules.Env): ChatRules.Config? {
+        config?.let { return it }
+        val ctx = Affiliateo.chatContext() ?: return null
+        val saved = prefs(ctx).getString(ChatRules.configKey(e.appId), null) ?: return null
+        val answer = ChatRules.parseConfig(saved)
+        if (!answer.enabled) return null
+        config = answer
+        // The greeting's red 1 comes with it (4.17.0): the kept answer says whether it counts.
+        noteGreeting(answer, e)
+        return answer
     }
 
     fun setLook(next: ChatRules.BubbleLook) = onMain {
@@ -307,6 +361,13 @@ internal object LiveChat {
 
     fun setPlaceholder(text: String?) = onMain {
         placeholder = text
+        recheckAhead()
+    }
+
+    /** The app's own words for the bubble (4.20.0), over the dashboard's: null for the dashboard's, "" for none. */
+    fun setLabel(text: String?) = onMain {
+        labelCode = text
+        placeBubble()
     }
 
     /** The app's own seconds between wiggles, over the dashboard's (0: never). */
@@ -420,13 +481,25 @@ internal object LiveChat {
      * pushes a reply only to the phone registered for the person the thread
      * belongs to. (A switch between two people is a sign-out: forget().)
      */
-    fun personChanged() = onMain { syncPush() }
+    fun personChanged() = onMain {
+        syncPush()
+        recheckAhead()
+    }
+
+    /** Affiliateo's visitor id arrived (this launch's first identify): a chat page loaded ahead without it goes, and a new one comes (4.20.0). */
+    fun visitorKnown() = onMain { recheckAhead() }
 
     /** The person opted out of tracking: the server forgets this phone's push token (their chat carries no device id from now on). */
-    fun optedOut() = onMain { forgetPush(hold = false) }
+    fun optedOut() = onMain {
+        forgetPush(hold = false)
+        recheckAhead()
+    }
 
     /** They opted back in: the phone may be registered again. */
-    fun optedIn() = onMain { syncPush() }
+    fun optedIn() = onMain {
+        syncPush()
+        recheckAhead()
+    }
 
     fun setBottomPadding(dp: Int) = onMain {
         bottomPaddingDp = dp.coerceIn(0, 400)
@@ -486,8 +559,25 @@ internal object LiveChat {
     }
 
     fun open(activity: Activity) = onMain {
-        if (env == null) {
+        val e = env ?: run {
             Log.w(LOG_TAG, "openChat: call Affiliateo.configure() first")
+            return@onMain
+        }
+        // An answer that says the chat is on is already here (4.20.0): it opens
+        // at once and asks the server behind it. Switched off meanwhile, it
+        // closes again, as it does for a config frame.
+        if (ChatRules.opensAtOnce(recallConfig(e))) {
+            present(activity)
+            scope.launch {
+                if (!refreshConfig(force = false).enabled) {
+                    log("the chat is off for this app")
+                    chatScreen?.get()?.finish()
+                    placeBubble()
+                } else if (screenOpen) {
+                    // A greeting written since: they are in the chat, so it does not count as unread.
+                    greetingSeen(e)
+                }
+            }
             return@onMain
         }
         val ref = WeakReference(activity)
@@ -530,10 +620,14 @@ internal object LiveChat {
             visitorOnline = false
             setUnread(0)
             chatScreen?.get()?.finish()
+            // The chat page holds their messages (4.20.0): a hidden one goes
+            // now, one on screen as its sheet has slid away (pageBack).
+            pages.drop()
             // Their replies stop coming to this phone as pushes, and the ones
             // already showing go (4.17.0). The next person's thread registers it again.
             forgetPush(hold = true)
             ChatNotices.clear(ctx)
+            recheckAhead()
         }
     }
 
@@ -584,8 +678,8 @@ internal object LiveChat {
         // more than one caller can wait for the same answer, and the one that
         // placed the bubble may have run before this line.
         paintBubble()
-        // The chat is on: the app channel may be tried again.
-        if (answer.enabled) appRefused = false
+        // The chat is on: the app channel may be tried again. Off: no page is kept for it (4.20.0).
+        if (answer.enabled) appRefused = false else pages.drop()
         afterConfig()
         return answer
     }
@@ -602,6 +696,13 @@ internal object LiveChat {
         val greetingId = answer.bubble.greetingId
         greetingPending = answer.enabled && greetingId != null && ctx != null &&
             storedToken(ctx, e.appId) == null && prefs(ctx).getString(ChatRules.greetingKey(e.appId), null) != greetingId
+    }
+
+    /** They see the greeting now; a new one counts again. */
+    private fun greetingSeen(e: ChatRules.Env) {
+        val id = config?.bubble?.greetingId
+        if (id != null) Affiliateo.chatContext()?.let { prefs(it).edit().putString(ChatRules.greetingKey(e.appId), id).apply() }
+        greetingPending = false
     }
 
     /**
@@ -621,6 +722,7 @@ internal object LiveChat {
         if (!answer.enabled) {
             log("the chat was switched off for this app")
             chatScreen?.get()?.finish()
+            pages.drop()
         }
         placeBubble()
         afterConfig()
@@ -1103,6 +1205,7 @@ internal object LiveChat {
             existing?.let { container.removeView(it) }
             stopLive()
             syncWiggle(false)
+            syncAhead(false)
             return
         }
         // A phone gets the owner's phone size ("auto" makes it smaller), a tablet the other.
@@ -1126,11 +1229,22 @@ internal object LiveChat {
             bubble.bottomPaddingDp = bottomPaddingDp
             bubble.requestPlace()
         }
+        bubble.setLabel(labelNow(activity, e, style))
         bubble.bringToFront()
         paintBubble()
         startLive()
         syncWiggle(true)
+        syncAhead(true)
     }
+
+    /** The words on the bubble right now (4.20.0), or null for the circle. */
+    private fun labelNow(context: Context, e: ChatRules.Env, bubble: ChatRules.Bubble): String? = ChatRules.bubbleLabel(
+        code = labelCode,
+        bubble = bubble,
+        languageTag = Locale.getDefault().toLanguageTag(),
+        opened = prefs(context).getBoolean(ChatRules.openedKey(e.appId), false),
+        hasToken = storedToken(context, e.appId) != null,
+    )
 
     // ── The wiggle (4.17.0) ────────────────────────────────────────────────
 
@@ -1179,39 +1293,148 @@ internal object LiveChat {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
         }
 
+    // ── The page loaded ahead, and who saw the bubble (4.20.0) ─────────────
+
+    /**
+     * Keeps the bubble's 1.5 seconds in step with the bubble being on screen
+     * ([shown]), the app in front and the chat closed: when they are over, the
+     * chat page is loaded ahead and this phone counts as one that saw the
+     * bubble. A page that no longer fits (another person, theme, language or
+     * look) goes here already, and a new one waits its own 1.5 seconds.
+     * Nothing runs while there is nothing to do.
+     */
+    private fun syncAhead(shown: Boolean) {
+        val e = env
+        val activity = resumed?.get()
+        if (!shown || startedCount == 0 || screenOpen || e == null || activity == null) {
+            main.removeCallbacks(seenTick)
+            seenWaiting = false
+            return
+        }
+        val wantsPage = pages.wanted(keyFor(activity, e)) == null && mayLoadAhead(activity, e)
+        if (seenWaiting || (!wantsPage && !countsSeen(activity, e))) return
+        seenWaiting = true
+        main.postDelayed(seenTick, ChatRules.BUBBLE_SEEN_MS)
+    }
+
+    /** Something a chat page is made with may have changed: one that no longer fits goes, and with the bubble on screen a new one is on its way. */
+    private fun recheckAhead() {
+        val activity = resumed?.get()
+        val shown = bubbleIn(activity) != null
+        syncAhead(shown)
+        val e = env ?: return
+        // No bubble here (the app opens the chat from its own button): a page kept from the last time may still be there.
+        if (!shown && activity != null && activity !is ChatActivity && pages.page != null) pages.wanted(keyFor(activity, e))
+    }
+
+    private val seenTick = Runnable {
+        seenWaiting = false
+        val e = env ?: return@Runnable
+        val activity = resumed?.get() ?: return@Runnable
+        if (startedCount == 0 || screenOpen || bubbleIn(activity)?.isShown != true) return@Runnable
+        countSeen(activity, e)
+        // In a quiet moment of the main thread, never in the middle of the app's own drawing.
+        Looper.myQueue().addIdleHandler {
+            loadAhead()
+            false
+        }
+    }
+
+    private fun mayLoadAhead(context: Context, e: ChatRules.Env): Boolean {
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return SystemClock.elapsedRealtime() >= noPageBefore &&
+            ChatRules.loadsAhead(config, screenOpen, startedCount > 0, power?.isPowerSaveMode == true, e.optedOut)
+    }
+
+    /** Makes the chat page off screen, unless one that fits is already there. */
+    private fun loadAhead() {
+        val e = env ?: return
+        val activity = resumed?.get() ?: return
+        if (bubbleIn(activity) == null || !mayLoadAhead(activity, e)) return
+        val key = keyFor(activity, e)
+        if (pages.wanted(key) != null) return
+        val page = try {
+            ChatPage(activity, key, ChatRules.pageUrl(key, warm = true), e.apiUrl, e.appId, ChatActivity.sheetColor(key.theme == "dark"), e.debug)
+        } catch (err: Exception) {
+            // No web engine on this phone right now (it is being updated, or switched off).
+            log("the chat page could not be loaded ahead (${err.javaClass.simpleName})")
+            noPageBefore = SystemClock.elapsedRealtime() + ChatRules.PAGE_HOLD_MS
+            return
+        }
+        pages.hold(page)
+        val (width, height) = ChatActivity.pageSize(activity)
+        page.layOut(width, height)
+        log("chat page loaded ahead")
+    }
+
+    /** A hidden page went wrong (its load, or its process): it goes, and no new one comes for a while. */
+    fun pageGone(page: ChatPage) {
+        noPageBefore = SystemClock.elapsedRealtime() + ChatRules.PAGE_HOLD_MS
+        pages.discard(page)
+    }
+
+    private fun memoryShort() {
+        noPageBefore = SystemClock.elapsedRealtime() + ChatRules.PAGE_HOLD_MS
+        pages.drop()
+    }
+
+    private fun countsSeen(context: Context, e: ChatRules.Env): Boolean =
+        ChatRules.countsSeen(prefs(context).getBoolean(ChatRules.seenKey(e.appId), false), seenTried, e.optedOut)
+
+    /** Counts this phone as one that saw the bubble, once: kept once the server has it, else tried again next launch. */
+    private fun countSeen(context: Context, e: ChatRules.Env) {
+        if (!countsSeen(context, e)) return
+        val body = ChatRules.reachBody(e) ?: return
+        seenTried = true
+        val store = prefs(context)
+        scope.launch {
+            if (ChatReachApi.send(e.apiUrl, body.toString())) store.edit().putBoolean(ChatRules.seenKey(e.appId), true).apply()
+        }
+    }
+
+    /** What a chat page opened over this screen now is made with. */
+    private fun keyFor(activity: Activity, e: ChatRules.Env): ChatRules.PageKey {
+        // Read before the thread's key: a sign-out in between leaves a page nobody uses.
+        val signOuts = ChatSignOuts.current
+        val dark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        return ChatRules.pageKey(
+            env = e,
+            signOuts = signOuts,
+            token = storedToken(activity, e.appId),
+            theme = if (dark) "dark" else "light",
+            language = Locale.getDefault().toLanguageTag(),
+            sendColor = look.sendColor,
+            placeholder = placeholder,
+            config = config,
+        )
+    }
+
     // ── The chat screen ───────────────────────────────────────────────────
 
     private fun present(activity: Activity) {
         if (screenOpen) return
         val e = env ?: return
-        val dark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val url = ChatRules.chatUrl(
-            env = e,
-            token = storedToken(activity, e.appId),
-            platform = "android",
-            language = Locale.getDefault().toLanguageTag(),
-            theme = if (dark) "dark" else "light",
-            sendColor = look.sendColor,
-            placeholder = placeholder,
-        )
-        // They see the greeting now; a new one counts again.
-        config?.bubble?.greetingId?.let { prefs(activity).edit().putString(ChatRules.greetingKey(e.appId), it).apply() }
-        greetingPending = false
+        val key = keyFor(activity, e)
+        // A page that no longer fits goes; the chat screen takes the one that does (pageFor), or makes one with this key.
+        pages.wanted(key)
+        openKey = key
+        greetingSeen(e)
         screenOpen = true
         placeBubble()
-        // They are about to read it all: the notifications go (4.17.0).
-        ChatNotices.clear(activity.applicationContext)
         val intent = Intent(activity, ChatActivity::class.java)
-            .putExtra(ChatActivity.EXTRA_URL, url)
+            .putExtra(ChatActivity.EXTRA_URL, ChatRules.pageUrl(key, warm = false))
             .putExtra(ChatActivity.EXTRA_API_URL, e.apiUrl)
             .putExtra(ChatActivity.EXTRA_APP_ID, e.appId)
-            .putExtra(ChatActivity.EXTRA_DARK, dark)
+            .putExtra(ChatActivity.EXTRA_DARK, key.theme == "dark")
             .putExtra(ChatActivity.EXTRA_DEBUG, e.debug)
         try {
             activity.startActivity(intent)
             // The sheet slides itself up: no window animation on top of it.
             @Suppress("DEPRECATION")
             activity.overridePendingTransition(0, 0)
+            // Opened on this phone (4.20.0): the bubble is the circle from now on.
+            // (The notifications go as the screen comes up: chatSeen.)
+            prefs(activity).edit().putBoolean(ChatRules.openedKey(e.appId), true).apply()
         } catch (err: Exception) {
             screenOpen = false
             Log.w(LOG_TAG, "openChat: the chat screen did not open (${err.javaClass.simpleName})")
@@ -1221,6 +1444,34 @@ internal object LiveChat {
     fun chatOpened(activity: ChatActivity) = onMain {
         screenOpen = true
         chatScreen = WeakReference(activity)
+        // Switched off between the tap and this screen (4.20.0: the chat no longer waits for the server's answer).
+        if (config?.enabled == false) activity.finish()
+    }
+
+    /** The page for a chat screen coming up (4.20.0): the one loaded ahead or kept, or the one the screen had before Android made it again. */
+    fun pageFor(apiUrl: String, appId: String): ChatPage? = pages.page?.takeIf { it.isFor(apiUrl, appId) && !it.failed }
+
+    /** A page made by the chat screen itself, when none was waiting; null when the phone has no web engine right now. */
+    fun makePage(activity: ChatActivity, url: String, apiUrl: String, appId: String, background: Int, debug: Boolean): ChatPage? {
+        // None after Android ended the app in between: that page is not kept after the close.
+        val key = openKey?.takeIf { it.apiUrl == apiUrl && it.appId == appId }
+        openKey = null
+        return try {
+            ChatPage(activity, key, url, apiUrl, appId, background, debug).also { pages.hold(it) }
+        } catch (err: Exception) {
+            Log.w(LOG_TAG, "openChat: the chat page could not be made (${err.javaClass.simpleName})")
+            null
+        }
+    }
+
+    /**
+     * The chat screen gives its page back (4.20.0), as it closes or as Android
+     * makes it again: hidden, told so, and kept for the next time, unless the
+     * person signed out, the chat was switched off or the page never loaded.
+     */
+    fun pageBack(page: ChatPage) {
+        page.hide()
+        if (!ChatRules.keepsAfterClose(page.key, ChatSignOuts.current, page.failed, chatOn = config?.enabled != false)) pages.discard(page)
     }
 
     fun chatClosed() = onMain {
@@ -1230,7 +1481,7 @@ internal object LiveChat {
         placeBubble()
     }
 
-    /** The chat screen is in front (again): whatever notification is still up, they are reading the chat now. */
+    /** The chat screen is in front (again): whatever notification is still up goes, they are reading the chat now. */
     fun chatSeen(activity: ChatActivity) {
         ChatNotices.clear(activity.applicationContext)
     }
@@ -1241,11 +1492,19 @@ internal object LiveChat {
  * chat; a finger that moves past the touch slop drags it, and it stays where
  * it was left from then on. A finger kept still on it for ChatRules.HOLD_MS
  * starts hide mode instead (4.19.0, enterHideMode): it jiggles and shows a
- * red X that hides it. The view is 4 dp bigger than the circle on each side
- * so the red number, the green dot and the red X fit inside it. A wiggle
- * (4.17.0) turns and grows the whole view about its middle, so the circle,
- * the red number and the green dot move as one piece; hide mode's jiggle
- * turns it the same way.
+ * red X that hides it. A wiggle (4.17.0) turns and grows the whole view about
+ * its middle, so the circle, the red number and the green dot move as one
+ * piece; hide mode's jiggle turns it the same way.
+ *
+ * With words (4.20.0, setLabel) the circle is a pill: as high as the circle,
+ * the icon, then the words. Its place is still the circle's: the pill hangs
+ * on that circle and grows towards the middle of the screen
+ * (ChatRules.pillRight). BubbleBody draws either one, its shadow and the
+ * see-through gaps around the red number and the green dot.
+ *
+ * The touch box is 4 dp bigger than the circle (or pill) on each side, so the
+ * red number, the green dot and the red X fit inside it. The view is another
+ * SHADOW_DP bigger, the shadow's room, where touches go to the app behind.
  */
 @SuppressLint("ViewConstructor")
 internal class ChatBubbleView(
@@ -1263,30 +1522,59 @@ internal class ChatBubbleView(
     /** The person hid the bubble (4.19.0): the red X, or TalkBack's action. */
     private val onHide: () -> Unit,
 ) : FrameLayout(context) {
+    private companion object {
+        /** The shadow's room around the touch box, in dp. */
+        const val SHADOW_DP = 16f
+        /** How far the bubble starts from the window's edges, in dp. */
+        const val MARGIN_DP = 20f
+    }
+
     /** Dp the app keeps free above the bottom bars: the bubble starts above them and is never dragged into them. */
     var bottomPaddingDp = 0
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float) = (value * density).toInt()
 
     private val circlePx = dp(sizeDp.toFloat())
-    /** How far the circle sits in from the box's edges. */
+    /** How far the circle sits in from the touch box's edges. */
     private val padDp = 4f
-    private val padPx = dp(padDp)
+    /** The shadow's room around the touch box. */
+    private val shadowPx = dp(SHADOW_DP)
+    /** How far the circle sits in from the view's edges. */
+    private val insetPx = dp(padDp) + shadowPx
     /** The red number and the green dot, scaled with the circle. */
     private val badge = ChatRules.badgeMetrics(sizeDp)
-    private val boxPx = circlePx + 2 * padPx
+    /** Their places and sizes in whole px, for the badges and for the holes they sit in. */
+    private val badgePx = ChatRules.BadgeMetrics(
+        pillHeight = dp(badge.pillHeight).toFloat(),
+        pillFont = badge.pillFont,
+        pillPadding = dp(badge.pillPadding).toFloat(),
+        pillOffset = dp(badge.pillOffset).toFloat(),
+        dot = dp(badge.dot).toFloat(),
+        dotOffset = dp(badge.dotOffset).toFloat(),
+        border = dp(badge.border).coerceAtLeast(1).toFloat(),
+    )
 
     private val pill = TextView(context)
     private val dot = View(context)
+    private val body: BubbleBody
+    private val language = Locale.getDefault().toLanguageTag()
     /** What TalkBack says, in the person's language (4.15.2, review E14). */
-    private val words = ChatRules.chatWords(Locale.getDefault().toLanguageTag())
+    private val words = ChatRules.chatWords(language)
+    /** The words on the bubble (4.20.0), or null for the circle. */
+    private var label: String? = null
+    /** How wide the circle or the pill is. */
+    private var widthPx = circlePx
+    private var unread = 0
 
     /**
-     * Distance of the circle from the content's right and bottom edges, in dp,
-     * system bars included, once the person has dragged it (now or on an
-     * earlier launch). Until then the bubble follows the owner's corner.
+     * Distance of the circle (also the one a pill hangs on) from the content's
+     * right and bottom edges, in dp, system bars included, once the person has
+     * dragged it (now or on an earlier launch). Until then the bubble follows
+     * the owner's corner.
      */
     private var dragged: Pair<Float, Float>? = LiveChat.savedOffset(context, appId)
+    /** The bubble's own distance from those edges while a finger drags it. */
+    private var dragAt: Pair<Float, Float>? = null
     private var downX = 0f
     private var downY = 0f
     private var startOffset = Pair(0f, 0f)
@@ -1319,8 +1607,14 @@ internal class ChatBubbleView(
     private val hideModeOver = Runnable { endHideMode() }
     private val hideX: HideXView
 
+    /** The content the bubble is on, watched for a new width (the phone turned, the window resized): a pill may have to hang the other way, or fit a narrower one. */
+    private var window: View? = null
+    private val windowWatch = OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+        if (right - left != oldRight - oldLeft) requestPlace()
+    }
+
     init {
-        layoutParams = LayoutParams(boxPx, boxPx, Gravity.BOTTOM or Gravity.END)
+        layoutParams = LayoutParams(circlePx + 2 * insetPx, circlePx + 2 * insetPx, Gravity.BOTTOM or Gravity.RIGHT)
         // Laid out left to right in every language (4.19.0): the red X stays at
         // the top-left and the red number at the top-right, as on the other
         // platforms, and the circle stays inside its own shadow.
@@ -1330,28 +1624,14 @@ internal class ChatBubbleView(
         isClickable = true
         isFocusable = true
         contentDescription = words.chat
-        // The bubble casts the shadow itself, shaped like the circle: a
-        // shadow cast by a view inside it would be cut off square at this
-        // view's edges.
-        outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setOval(padPx, padPx, padPx + circlePx, padPx + circlePx)
-            }
-        }
-        val tint = ChatRules.colorInt(colors.first)
-        if (!glass) {
-            // The solid circle casts its own shadow, in its color; glass carries
-            // its edge with the stroke and the light at the top instead.
-            elevation = dp(8f).toFloat()
-            if (Build.VERSION.SDK_INT >= 28) {
-                outlineSpotShadowColor = tint
-                outlineAmbientShadowColor = tint
-            }
-        }
-        addView(
-            BubbleCircle(context, circlePx, tint, ChatRules.colorInt(colors.second), glass),
-            LayoutParams(circlePx, circlePx).apply { leftMargin = padPx; topMargin = padPx },
-        )
+        // Over whatever the app raised as high as this, as before 4.20.0, but
+        // without Android's own shadow: that one cannot have the gaps around
+        // the red number and the green dot cut out, so BubbleBody draws it.
+        // (Glass was never raised: it carries its edge itself.)
+        outlineProvider = null
+        if (!glass) elevation = dp(8f).toFloat()
+        body = BubbleBody(context, sizeDp, circlePx, insetPx, ChatRules.colorInt(colors.first), ChatRules.colorInt(colors.second), glass, ChatRules.mirrorsPill(language))
+        addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         pill.setTextColor(Color.WHITE)
         // In dp like the pill around it (4.15.2, review E19): in sp a large font
@@ -1359,74 +1639,131 @@ internal class ChatBubbleView(
         pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, badge.pillFont)
         pill.typeface = Typeface.DEFAULT_BOLD
         pill.gravity = Gravity.CENTER
-        pill.minWidth = dp(badge.pillHeight)
-        pill.setPadding(dp(badge.pillPadding), 0, dp(badge.pillPadding), 0)
+        pill.minWidth = badgePx.pillHeight.toInt()
         pill.includeFontPadding = false
-        pill.background = GradientDrawable().apply {
-            setColor(Color.parseColor("#EF4444"))
-            cornerRadius = dp(badge.pillHeight) / 2f
-            setStroke(dp(badge.border).coerceAtLeast(1), Color.WHITE)
-        }
+        // Drawn smaller than its place by what used to be its white ring
+        // (4.20.0); the body has a hole as big as the place.
+        pill.background = InsetDrawable(
+            GradientDrawable().apply {
+                setColor(Color.parseColor("#EF4444"))
+                cornerRadius = badgePx.pillHeight / 2 - badgePx.border
+            },
+            badgePx.border.toInt(),
+        )
+        // After the background, which brings a padding of its own.
+        pill.setPadding(badgePx.pillPadding.toInt(), 0, badgePx.pillPadding.toInt(), 0)
         pill.visibility = GONE
         pill.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        // The box is 4 dp bigger than the circle on each side; the pill sits pillOffset out from the circle.
+        // pillOffset out from the circle's (or the pill's) top-right corner.
         addView(
             pill,
-            LayoutParams(LayoutParams.WRAP_CONTENT, dp(badge.pillHeight), Gravity.TOP or Gravity.END).apply {
-                topMargin = padPx - dp(badge.pillOffset)
-                rightMargin = padPx - dp(badge.pillOffset)
+            LayoutParams(LayoutParams.WRAP_CONTENT, badgePx.pillHeight.toInt(), Gravity.TOP or Gravity.RIGHT).apply {
+                topMargin = insetPx - badgePx.pillOffset.toInt()
+                rightMargin = insetPx - badgePx.pillOffset.toInt()
             },
         )
 
-        dot.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#22C55E"))
-            setStroke(dp(badge.border).coerceAtLeast(1), Color.WHITE)
-        }
+        dot.background = InsetDrawable(
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#22C55E"))
+            },
+            badgePx.border.toInt(),
+        )
         dot.visibility = GONE
         addView(
             dot,
-            LayoutParams(dp(badge.dot), dp(badge.dot)).apply {
-                leftMargin = padPx - dp(badge.dotOffset)
-                topMargin = padPx - dp(badge.dotOffset)
+            LayoutParams(badgePx.dot.toInt(), badgePx.dot.toInt(), Gravity.TOP or Gravity.LEFT).apply {
+                leftMargin = insetPx - badgePx.dotOffset.toInt()
+                topMargin = insetPx - badgePx.dotOffset.toInt()
             },
         )
 
-        // Hide mode's red X (4.19.0), over the circle's top-left edge, with the red number's white edge.
-        hideX = HideXView(context, dp(badge.border).coerceAtLeast(1), words.hide) { hideNow() }
+        // Hide mode's red X (4.19.0), over the circle's top-left edge, with a white edge of its own.
+        hideX = HideXView(context, badgePx.border.toInt(), words.hide) { hideNow() }
         addView(
             hideX,
             LayoutParams(dp(ChatRules.HIDE_X_DP), dp(ChatRules.HIDE_X_DP), Gravity.TOP or Gravity.LEFT).apply {
-                leftMargin = dp(ChatRules.hideXOrigin(padDp))
-                topMargin = dp(ChatRules.hideXOrigin(padDp))
+                leftMargin = shadowPx + dp(ChatRules.hideXOrigin(padDp))
+                topMargin = shadowPx + dp(ChatRules.hideXOrigin(padDp))
             },
         )
+        fit()
     }
 
     override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
     fun update(unread: Int, online: Boolean) {
         this.online = online
+        this.unread = unread
         val text = ChatRules.badgeText(unread)
-        if (text != null) {
-            pill.text = text
-            pill.visibility = VISIBLE
-            contentDescription = words.unread(unread)
-        } else {
-            pill.visibility = GONE
-            contentDescription = words.chat
-        }
+        if (text != null) pill.text = text
+        pill.visibility = if (text != null) VISIBLE else GONE
+        describe()
         showDot()
     }
 
-    /** The green dot: while someone is online and no red number shows, and never in hide mode, where the red X takes its corner. */
+    /** The words beside the icon (4.20.0), or null for the circle; they may change while the bubble shows. */
+    fun setLabel(text: String?) {
+        if (text == label) return
+        label = text
+        describe()
+        fit()
+        requestPlace()
+    }
+
+    /** What TalkBack reads: the unread count, else the bubble's own words, else "Chat". */
+    private fun describe() {
+        contentDescription = if (unread > 0) words.unread(unread) else label ?: words.chat
+    }
+
+    /** The green dot: while someone is online, beside the red number too (4.20.0), but never in hide mode, where the red X takes its corner. */
     private fun showDot() {
-        dot.visibility = if (online && pill.visibility != VISIBLE && !inHideMode) VISIBLE else GONE
+        dot.visibility = if (ChatRules.showsDot(online, inHideMode)) VISIBLE else GONE
+        drawBody()
+    }
+
+    /** As wide as the words need, never wider than the window less the bubble's margins. */
+    private fun fit() {
+        val shown = label
+        val width = if (shown == null) {
+            circlePx
+        } else {
+            val (_, right, _, left) = barOverlap()
+            val room = windowWidth() - (left + right) / density - 2 * MARGIN_DP
+            Math.ceil((ChatRules.pillWidth(sizeDp, body.measure(shown) / density, room) * density).toDouble()).toInt()
+        }
+        if (width != widthPx) {
+            widthPx = width
+            layoutParams = layoutParams.also { it.width = width + 2 * insetPx }
+        }
+        drawBody()
+    }
+
+    /** The circle or the pill, with a hole for each badge that shows. */
+    private fun drawBody() {
+        val number = if (pill.visibility == VISIBLE) {
+            pill.measure(
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+                MeasureSpec.makeMeasureSpec(badgePx.pillHeight.toInt(), MeasureSpec.EXACTLY),
+            )
+            pill.measuredWidth.toFloat()
+        } else {
+            null
+        }
+        body.show(widthPx, label, ChatRules.badgeHoles(widthPx.toFloat(), badgePx, number, dot.visibility == VISIBLE))
+    }
+
+    /** The content's width, in dp; the screen's until the bubble is on one. */
+    private fun windowWidth(): Float {
+        val width = (parent as? View)?.width ?: 0
+        return (if (width > 0) width else resources.displayMetrics.widthPixels) / density
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         requestApplyInsets()
+        window = (parent as? View)?.also { it.addOnLayoutChangeListener(windowWatch) }
         post { place() }
     }
 
@@ -1434,6 +1771,8 @@ internal class ChatBubbleView(
         removeCallbacks(hold)
         endHideMode()
         stopWiggle()
+        window?.removeOnLayoutChangeListener(windowWatch)
+        window = null
         super.onDetachedFromWindow()
     }
 
@@ -1447,6 +1786,11 @@ internal class ChatBubbleView(
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
+        // TalkBack's frame goes around the bubble, not around its shadow's room.
+        val bounds = Rect()
+        info.getBoundsInScreen(bounds)
+        bounds.inset(shadowPx, shadowPx)
+        info.setBoundsInScreen(bounds)
         info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.affiliateo_chat_hide_action, words.hide))
     }
 
@@ -1482,11 +1826,14 @@ internal class ChatBubbleView(
 
     /** The bubble as it stands at this point of a wiggle (0: level, its own size). */
     private fun pose(fraction: Float) {
-        rotation = ChatRules.wiggleDegrees(fraction)
+        rotation = ChatRules.wiggleDegrees(fraction) * turnShare()
         val size = ChatRules.wiggleScale(fraction)
         scaleX = size
         scaleY = size
     }
+
+    /** A pill turns less than the circle: its ends would swing too far (4.20.0). */
+    private fun turnShare() = ChatRules.turnShare(sizeDp, widthPx / density)
 
     private fun stopWiggle() {
         wiggling?.cancel()
@@ -1542,7 +1889,8 @@ internal class ChatBubbleView(
     }
 
     private fun startJiggle() {
-        jiggle = ObjectAnimator.ofFloat(this, View.ROTATION, -ChatRules.JIGGLE_DEGREES, ChatRules.JIGGLE_DEGREES).apply {
+        val turn = ChatRules.JIGGLE_DEGREES * turnShare()
+        jiggle = ObjectAnimator.ofFloat(this, View.ROTATION, -turn, turn).apply {
             duration = ChatRules.JIGGLE_SWING_MS
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
@@ -1594,17 +1942,24 @@ internal class ChatBubbleView(
 
     /** In the owner's corner, or where the person left it. */
     private fun place() {
+        fit()
+        dragAt?.let {
+            move(clamp(it, widthPx / density))
+            return
+        }
         val spot = dragged
         if (spot != null) {
-            move(spot)
+            val circle = clamp(spot, sizeDp.toFloat())
+            val width = widthPx / density
+            move(clamp(Pair(ChatRules.pillRight(circle.first, sizeDp, width, windowWidth()), circle.second), width))
             return
         }
         val params = layoutParams as? LayoutParams ?: return
         val (bottom, right, top, left) = barOverlap()
-        val margin = dp(20f) - padPx
+        val margin = dp(MARGIN_DP) - insetPx
         val isTop = position.startsWith("top")
         val isLeft = position.endsWith("left")
-        params.gravity = (if (isTop) Gravity.TOP else Gravity.BOTTOM) or (if (isLeft) Gravity.START else Gravity.END)
+        params.gravity = (if (isTop) Gravity.TOP else Gravity.BOTTOM) or (if (isLeft) Gravity.LEFT else Gravity.RIGHT)
         params.topMargin = if (isTop) margin + top else 0
         params.bottomMargin = if (isTop) 0 else margin + bottom + dp(bottomPaddingDp.toFloat())
         params.leftMargin = if (isLeft) margin + left else 0
@@ -1647,46 +2002,57 @@ internal class ChatBubbleView(
         )
     }
 
-    /** Where the circle is now, as dp from the content's right and bottom edges. */
+    /** Where the circle or the pill is now, as dp from the content's right and bottom edges. */
     private fun currentOffset(): Pair<Float, Float> {
-        val parent = parent as? View ?: return Pair(20f, 20f)
-        return Pair((parent.width - right + padPx) / density, (parent.height - bottom + padPx) / density)
+        val parent = parent as? View ?: return Pair(MARGIN_DP, MARGIN_DP)
+        return Pair((parent.width - right + insetPx) / density, (parent.height - bottom + insetPx) / density)
     }
 
-    private fun clamp(point: Pair<Float, Float>): Pair<Float, Float> {
+    /** The nearest spot, as dp from the right and bottom edges, where something [width] dp wide and as high as the circle is inside the window as a whole. */
+    private fun clamp(point: Pair<Float, Float>, width: Float): Pair<Float, Float> {
         val parent = parent as? View ?: return point
         val (bottom, right, top, left) = barOverlap()
-        val width = parent.width / density
         val height = parent.height / density
         val minX = right / density + 8f
         val minY = bottom / density + bottomPaddingDp + 8f
-        val maxX = (width - sizeDp - left / density - 8f).coerceAtLeast(minX)
+        val maxX = (windowWidth() - width - left / density - 8f).coerceAtLeast(minX)
         val maxY = (height - sizeDp - top / density - 8f).coerceAtLeast(minY)
         return Pair(point.first.coerceIn(minX, maxX), point.second.coerceIn(minY, maxY))
     }
 
-    /** To a spot given as dp from the right and bottom edges. */
+    /** The circle or the pill to a spot given as dp from the right and bottom edges. */
     private fun move(point: Pair<Float, Float>) {
-        val next = clamp(point)
         val params = layoutParams as? LayoutParams ?: return
-        params.gravity = Gravity.BOTTOM or Gravity.END
+        params.gravity = Gravity.BOTTOM or Gravity.RIGHT
         params.topMargin = 0
         params.leftMargin = 0
-        params.rightMargin = (next.first * density).toInt() - padPx
-        params.bottomMargin = (next.second * density).toInt() - padPx
+        params.rightMargin = (point.first * density).toInt() - insetPx
+        params.bottomMargin = (point.second * density).toInt() - insetPx
         layoutParams = params
+    }
+
+    /** Let go after a drag: the place kept is the circle's (4.20.0), on the side of the screen the pill's middle is on. */
+    private fun settle() {
+        val at = dragAt ?: return
+        dragAt = null
+        dragged = Pair(ChatRules.circleRight(at.first, sizeDp, widthPx / density, windowWidth()), at.second)
     }
 
     /** Every touch is the bubble's own (the red X's included, hit-tested in onTouchEvent): the views inside it take none. */
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = true
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) gotDown = true
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // On the shadow's room: not the bubble's, the app behind gets it.
+            val inBox = event.x >= shadowPx && event.x < width - shadowPx && event.y >= shadowPx && event.y < height - shadowPx
+            if (!inBox) return false
+            gotDown = true
+        }
         return super.dispatchTouchEvent(event)
     }
 
     /** Whether a touch at the view's own (turned) x, y in px lands on the red X's target. */
-    private fun onX(event: MotionEvent) = ChatRules.onHideX(event.x / density, event.y / density, padDp)
+    private fun onX(event: MotionEvent) = ChatRules.onHideX((event.x - shadowPx) / density, (event.y - shadowPx) / density, padDp)
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1695,7 +2061,7 @@ internal class ChatBubbleView(
                 isTouched = true
                 downX = event.rawX
                 downY = event.rawY
-                startOffset = dragged ?: currentOffset()
+                startOffset = currentOffset()
                 dragging = false
                 downOnX = false
                 if (inHideMode) {
@@ -1725,14 +2091,15 @@ internal class ChatBubbleView(
                 // Past the slop: a drag, never a hold.
                 removeCallbacks(hold)
                 dragging = true
-                val next = clamp(Pair(startOffset.first - dx / density, startOffset.second - dy / density))
-                dragged = next
+                val next = clamp(Pair(startOffset.first - dx / density, startOffset.second - dy / density), widthPx / density)
+                dragAt = next
                 move(next)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 isTouched = false
                 removeCallbacks(hold)
+                settle()
                 if (downOnX) {
                     downOnX = false
                     if (inHideMode && onX(event)) hideNow() else endHideMode()
@@ -1748,6 +2115,7 @@ internal class ChatBubbleView(
             MotionEvent.ACTION_CANCEL -> {
                 isTouched = false
                 removeCallbacks(hold)
+                settle()
                 if (downOnX) endHideMode()
                 return true
             }
@@ -1793,11 +2161,11 @@ private class HideModeWatch(val original: Window.Callback, var bubble: ChatBubbl
 @SuppressLint("ViewConstructor")
 internal class HideXView(context: Context, borderPx: Int, label: String, private val onPress: () -> Unit) : View(context) {
     private val density = context.resources.displayMetrics.density
-    private val cross = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    private val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        style = android.graphics.Paint.Style.STROKE
+        style = Paint.Style.STROKE
         strokeWidth = ChatRules.HIDE_X_STROKE_DP * density
-        strokeCap = android.graphics.Paint.Cap.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
 
     init {
@@ -1814,7 +2182,7 @@ internal class HideXView(context: Context, borderPx: Int, label: String, private
 
     override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
-    override fun onDraw(canvas: android.graphics.Canvas) {
+    override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val middle = width / 2f
         // Two strokes HIDE_X_CROSS_DP long, corner to corner through the middle.
@@ -1825,67 +2193,191 @@ internal class HideXView(context: Context, borderPx: Int, label: String, private
 }
 
 /**
- * The bubble's circle in the owner's colors, with the website's speech bubble
- * in the icon color filling 60% of it. Solid: the color, a little lighter at
- * the top left (the website's gradient). Glass: see-through, tinted with the
- * color, light at the top like glass, with a fine white edge (Android has no
- * Liquid Glass, so this is its glass look).
+ * The bubble itself in the owner's colors: a circle with the website's speech
+ * bubble in the icon color filling 60% of it, or (4.20.0) a pill as high as
+ * that circle with the icon and words. Solid: the color, a little lighter at
+ * the top left (the website's gradient), over a soft shadow in that color.
+ * Glass: see-through, tinted with the color, light at the top like glass,
+ * with a fine white edge and no shadow (Android has no Liquid Glass, so this
+ * is its glass look).
+ *
+ * The red number and the green dot sit in holes (4.20.0) where the page
+ * behind shows through: their shapes are taken out of everything drawn here,
+ * the shadow included. That is why the shadow is drawn here and not by
+ * Android, whose own cannot have a hole.
+ *
+ * The view is as big as the bubble's whole box; the circle or pill starts
+ * [insetPx] in from its edges, which is also the shadow's room.
  */
 @SuppressLint("ViewConstructor")
-internal class BubbleCircle(
+internal class BubbleBody(
     context: Context,
-    private val sizePx: Int,
-    color: Int,
+    private val sizeDp: Int,
+    /** The circle, and how high the pill is. */
+    private val heightPx: Int,
+    private val insetPx: Int,
+    /** The owner's color. Not called "color": inside Paint().apply that would be the paint's own. */
+    private val tint: Int,
     iconColor: Int,
     private val glass: Boolean,
+    /** Arabic: the pill's icon is on the right. */
+    private val mirrored: Boolean,
 ) : View(context) {
-    private val density = context.resources.displayMetrics.density
-    private val fill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-    private val shine = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-    private val edge = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        style = android.graphics.Paint.Style.STROKE
-        strokeWidth = density
-        this.color = Color.argb(140, 255, 255, 255)
+    /** Px in a dp (a TextPaint has a "density" of its own). */
+    private val perDp = context.resources.displayMetrics.density
+    private val pill = ChatRules.pillMetrics(sizeDp)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = Color.argb(140, 255, 255, 255) }
+    private val icon = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = iconColor }
+    private val shade = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        this.color = Color.argb(SHADOW_ALPHA, Color.red(tint), Color.green(tint), Color.blue(tint))
     }
-    private val glyph = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { this.color = iconColor }
-    private val bubblePath = speechBubble(sizePx.toFloat())
+    /** In dp, like the pill around the words: a large font setting must not push them out of it. */
+    private val text = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = iconColor
+        textSize = pill.font * perDp
+        typeface = if (Build.VERSION.SDK_INT >= 28) Typeface.create(Typeface.DEFAULT, 600, false) else Typeface.DEFAULT_BOLD
+    }
+
+    // What it shows now.
+    private var widthPx = 0
+    private var words: String? = null
+    private var holes: List<ChatRules.Hole> = emptyList()
+
+    // How that is drawn, worked out once for each change.
+    private var shape = Path()
+    private var rim = Path()
+    private var glyph = Path()
+    private var shadow: Bitmap? = null
+    private var line: CharSequence? = null
+    private var lineX = 0f
+    private var lineY = 0f
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        val size = sizePx.toFloat()
+    }
+
+    /** How wide these words are on the pill, in px. */
+    fun measure(words: String): Float = text.measureText(words)
+
+    /** A circle or a pill [widthPx] wide, with these words (null: the circle's icon alone) and these holes (in px from its top-left corner). */
+    fun show(widthPx: Int, words: String?, holes: List<ChatRules.Hole>) {
+        if (widthPx == this.widthPx && words == this.words && holes == this.holes) return
+        val resized = widthPx != this.widthPx
+        this.widthPx = widthPx
+        this.words = words
+        this.holes = holes
+        if (resized) color()
+        shape()
+        words()
+        invalidate()
+    }
+
+    /** The colors over the whole circle or pill, as the website's: its gradients go by the box's size. */
+    private fun color() {
+        val w = widthPx.toFloat()
+        val h = heightPx.toFloat()
         if (glass) {
-            fill.color = Color.argb(150, Color.red(color), Color.green(color), Color.blue(color))
-            shine.shader = android.graphics.LinearGradient(
-                0f, 0f, 0f, size,
-                Color.argb(90, 255, 255, 255), Color.argb(0, 255, 255, 255),
-                android.graphics.Shader.TileMode.CLAMP,
-            )
+            fill.color = Color.argb(150, Color.red(tint), Color.green(tint), Color.blue(tint))
+            shine.shader = LinearGradient(0f, 0f, 0f, h, Color.argb(90, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP)
         } else {
             // color-mix(in oklab, color 55%, white), close enough in plain RGB.
             fun light(c: Int) = (c * 0.55f + 255 * 0.45f).toInt()
-            val lighter = Color.rgb(light(Color.red(color)), light(Color.green(color)), light(Color.blue(color)))
-            fill.shader = android.graphics.LinearGradient(0f, 0f, size, size, lighter, color, android.graphics.Shader.TileMode.CLAMP)
+            val lighter = Color.rgb(light(Color.red(tint)), light(Color.green(tint)), light(Color.blue(tint)))
+            // At 45 degrees through the middle, corner to corner (CSS's 135deg).
+            val reach = (w + h) / 4
+            fill.shader = LinearGradient(w / 2 - reach, h / 2 - reach, w / 2 + reach, h / 2 + reach, lighter, tint, Shader.TileMode.CLAMP)
         }
     }
 
-    override fun onDraw(canvas: android.graphics.Canvas) {
-        val r = sizePx / 2f
-        canvas.drawCircle(r, r, r, fill)
+    private fun shape() {
+        val w = widthPx.toFloat()
+        val h = heightPx.toFloat()
+        val whole = Path().apply { addRoundRect(0f, 0f, w, h, h / 2, h / 2, Path.Direction.CW) }
+        val cuts = holes.map { Path().apply { addRoundRect(it.left, it.top, it.right, it.bottom, it.radius, it.radius, Path.Direction.CW) } }
+        shape = Path(whole).cut(cuts)
+        glyph = if (words == null) {
+            speechBubble(h * 0.2f, h * 0.2f, h * 0.6f)
+        } else {
+            val box = pill.icon * perDp
+            val left = pill.leading * perDp
+            speechBubble(if (mirrored) w - left - box else left, (h - box) / 2, box)
+        }.cut(cuts)
         if (glass) {
-            canvas.drawCircle(r, r, r, shine)
-            canvas.drawCircle(r, r, r - edge.strokeWidth / 2, edge)
+            // A fine line along the inside of the edge, the gaps' edges too.
+            val line = Paint().apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2 * perDp
+            }
+            rim = Path().also { line.getFillPath(shape, it) }
+            rim.op(shape, Path.Op.INTERSECT)
+        } else {
+            shadow = shadowOf(whole, cuts)
         }
-        canvas.drawPath(bubblePath, glyph)
+    }
+
+    private fun Path.cut(cuts: List<Path>): Path = apply { cuts.forEach { op(it, Path.Op.DIFFERENCE) } }
+
+    /** The shadow of the whole bubble as a picture the size of this view, without the parts where the page shows through. */
+    private fun shadowOf(whole: Path, cuts: List<Path>): Bitmap {
+        val picture = Bitmap.createBitmap(widthPx + 2 * insetPx, heightPx + 2 * insetPx, Bitmap.Config.ALPHA_8)
+        val canvas = Canvas(picture)
+        canvas.translate(insetPx.toFloat(), insetPx.toFloat())
+        val blur = Paint(Paint.ANTI_ALIAS_FLAG).apply { maskFilter = BlurMaskFilter(SHADOW_BLUR_DP * perDp, BlurMaskFilter.Blur.NORMAL) }
+        canvas.save()
+        canvas.translate(0f, SHADOW_DROP_DP * perDp)
+        canvas.drawPath(whole, blur)
+        canvas.restore()
+        val clear = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+        cuts.forEach { canvas.drawPath(it, clear) }
+        return picture
+    }
+
+    /** The words' place on the pill, cut short with an ellipsis where they do not fit. */
+    private fun words() {
+        val words = words
+        if (words == null) {
+            line = null
+            return
+        }
+        val room = widthPx - pill.around * perDp
+        val wide = text.measureText(words)
+        // A pixel of grace: the pill's width was rounded.
+        val fitted: CharSequence = if (wide <= room + 1) words else TextUtils.ellipsize(words, text, room, TextUtils.TruncateAt.END)
+        line = fitted
+        val before = (pill.leading + pill.icon + pill.gap) * perDp
+        lineX = if (mirrored) widthPx - before - text.measureText(fitted, 0, fitted.length) else before
+        val font = text.fontMetrics
+        lineY = heightPx / 2f - (font.ascent + font.descent) / 2
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        shadow?.let { canvas.drawBitmap(it, 0f, 0f, shade) }
+        canvas.save()
+        canvas.translate(insetPx.toFloat(), insetPx.toFloat())
+        canvas.drawPath(shape, fill)
+        if (glass) {
+            canvas.drawPath(shape, shine)
+            canvas.drawPath(rim, edge)
+        }
+        canvas.drawPath(glyph, icon)
+        line?.let { canvas.drawText(it, 0, it.length, lineX, lineY, text) }
+        canvas.restore()
     }
 
     companion object {
-        /** The website bubble's speech bubble (public/chat.js, a 24-point drawing) filling 60% of a circle of `size`. */
-        fun speechBubble(size: Float): android.graphics.Path {
-            val scale = size * 0.6f / 24f
-            val inset = size * 0.2f
-            fun x(v: Float) = inset + v * scale
-            fun y(v: Float) = inset + v * scale
-            return android.graphics.Path().apply {
+        /** The solid bubble's shadow: how strong (of 255), how soft and how far below. */
+        private const val SHADOW_ALPHA = 90
+        private const val SHADOW_BLUR_DP = 9f
+        private const val SHADOW_DROP_DP = 3f
+
+        /** The website bubble's speech bubble (public/chat.js, a 24-point drawing) in a box `box` wide at `left`, `top`. */
+        fun speechBubble(left: Float, top: Float, box: Float): Path {
+            val scale = box / 24f
+            fun x(v: Float) = left + v * scale
+            fun y(v: Float) = top + v * scale
+            return Path().apply {
                 moveTo(x(12f), y(2.5f))
                 cubicTo(x(17.25f), y(2.5f), x(21.5f), y(6.4f), x(21.5f), y(11.25f))
                 cubicTo(x(21.5f), y(16.1f), x(17.25f), y(20f), x(12f), y(20f))
@@ -1900,3 +2392,26 @@ internal class BubbleCircle(
     }
 }
 
+/** The call that counts a phone as one that saw the bubble (POST /api/live-chat/reach, 4.20.0): no key and no cookie. Never throws. */
+internal object ChatReachApi {
+    /** Whether the server has it. */
+    suspend fun send(apiUrl: String, body: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val conn = URL("${apiUrl.trimEnd('/')}/api/live-chat/reach").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.useCaches = false
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.doOutput = true
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+}

@@ -631,6 +631,22 @@ object Affiliateo {
     )
 
     /**
+     * Words on the chat bubble, beside its icon (4.20.0), in your own words
+     * and language, over the ones in your dashboard's Live Chat settings: up
+     * to 24 characters. "" for no words (the round bubble); null for the
+     * dashboard's choice, which is also what never calling this gives.
+     *
+     * ```kotlin
+     * Affiliateo.setChatBubbleLabel(getString(R.string.chat_with_us))
+     * ```
+     *
+     * The words show until the person first opens the chat on their phone;
+     * from then on the bubble is round, whatever you pass here. Call it any
+     * time, also while the bubble shows.
+     */
+    fun setChatBubbleLabel(text: String?) = LiveChat.setLabel(text)
+
+    /**
      * The chat's message box text (4.15.0), in your own words and language,
      * over the Live Chat settings in your dashboard: up to 60 characters.
      * Pass your app's own translation; null goes back to the dashboard's.
@@ -761,9 +777,10 @@ object Affiliateo {
     fun chatNotificationsAllowed(context: Context) = LiveChat.notificationsAllowed(context)
 
     /**
-     * Open the chat from your own button (4.14.0), full screen over [activity].
-     * Does nothing while Live Chat is off for this app (with debug = true it
-     * says so in Logcat).
+     * Open the chat from your own button (4.14.0), over [activity]. It opens at
+     * once when the phone already knows the chat is on (4.20.0); only without
+     * any answer yet does it ask the server first. Does nothing while Live Chat
+     * is off for this app (with debug = true it says so in Logcat).
      *
      * ```kotlin
      * button.setOnClickListener { Affiliateo.openChat(this) }
@@ -1218,6 +1235,8 @@ object Affiliateo {
                 obfuscatedAccountId = obfuscatedAccountId
             )
             log("identify success", "visitor=${result.visitorId}, matched=${result.matched}, ref=${result.refCode}")
+            // A chat page loaded ahead carries the visitor id too (4.20.0).
+            LiveChat.visitorKnown()
 
             // The server knows this device now: bring it up to date on who is
             // signed in. Joined at the end, so this launch's work (which

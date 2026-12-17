@@ -38,12 +38,12 @@
 # release build stopped with "Missing class com.android.billingclient...".
 -dontwarn com.android.billingclient.**
 
-# Live Chat (4.14.0, ChatActivity.kt): the chat page calls
+# Live Chat (4.14.0, ChatPage.kt): the chat page calls
 # window.AffiliateoChatBridge.postMessage(json) by name. A shrunk release
 # build that renamed the method would leave the page talking to nothing: the
 # token of a new thread would never be kept and the close button would not
 # close.
--keepclassmembers class com.affiliateo.sdk.ChatActivity$Bridge {
+-keepclassmembers class com.affiliateo.sdk.ChatPage$* {
     @android.webkit.JavascriptInterface <methods>;
 }
 

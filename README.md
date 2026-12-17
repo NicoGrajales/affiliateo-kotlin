@@ -18,7 +18,7 @@ In your app's `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.affiliateo:affiliateo-kotlin:4.19.0")
+    implementation("com.github.affiliateo:affiliateo-kotlin:4.20.0")
 }
 ```
 
@@ -278,6 +278,9 @@ Affiliateo.setChatPlaceholder(getString(R.string.chat_placeholder))
 
 // How often the bubble wiggles, in seconds, over the dashboard's Wiggle setting (4.17.0); 0 or null is off
 Affiliateo.setChatBubbleWiggle(seconds = 45)
+
+// Your own words on the bubble, over the dashboard's (4.20.0); "" is no words, null is the dashboard's
+Affiliateo.setChatBubbleLabel("Chat with us")
 ```
 
 - Nothing shows until your code calls `showChatBubble()` or `openChat()`, so
@@ -301,7 +304,8 @@ Affiliateo.setChatBubbleWiggle(seconds = 45)
   (4.19.0, below). TalkBack reads it in
   the phone's language, with the unread count. It shows a red number for replies they have not read (live
   while the app is open), and a green dot while someone on your team is
-  online. Switching the chat off in your dashboard, or someone on your team
+  online, beside the red number too (4.20.0). Both sit in a see-through gap
+  cut out of the bubble, so they look right on any background (4.20.0). Switching the chat off in your dashboard, or someone on your team
   going online or offline, reaches the bubble at once while the app is open (4.16.0).
   On launch it shows at once from the last answer the phone kept, then checks
   with the server (4.15.0).
@@ -316,6 +320,9 @@ Affiliateo.setChatBubbleWiggle(seconds = 45)
   declared in the SDK's own manifest: nothing to add to yours. Back, the
   page's close button or a tap on the app around it closes it, and links you
   send open in the browser when the person taps them (4.15.4).
+- The chat opens at once (4.20.0): its page is loaded ahead once the bubble
+  has been on screen for 1.5 seconds (not in battery saver, not while opted
+  out) and kept, in memory only, after the chat closes. `logout()` throws it away.
 - The person needs no account. Their first message opens a thread, and the
   key to it is kept on the phone, in the app's no-backup folder, so it never
   goes into a backup or to a new phone (4.15.4). Your inbox labels the thread with the
@@ -330,6 +337,22 @@ Affiliateo.setChatBubbleWiggle(seconds = 45)
   while the phone has animations off (Remove animations).
 - Google Play Data safety: chat messages are **Messages, Other in-app
   messages**.
+
+### Words on the bubble (4.20.0)
+
+The bubble can carry a few words beside its icon ("Chat with us"), which
+makes it a pill as high as the circle. Write them in the Live Chat settings
+of your dashboard, with a version per language, or set them in code, in the
+person's own language:
+
+```kotlin
+Affiliateo.setChatBubbleLabel(getString(R.string.chat_bubble))   // these words
+Affiliateo.setChatBubbleLabel("")                                // no words, the circle
+Affiliateo.setChatBubbleLabel(null)                              // the dashboard decides (the default)
+```
+
+Up to 24 characters; you can change them at any time. They show until the
+person first opens the chat on this phone, then the bubble is the circle for good.
 
 ### Hold to hide (4.19.0)
 
