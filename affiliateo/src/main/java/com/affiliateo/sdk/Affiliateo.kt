@@ -206,6 +206,13 @@ object Affiliateo {
         // calls Affiliateo.page(name) per screen, matching the Mixpanel /
         // Amplitude mobile model. predictable + debuggable +
         // no ghost events.
+        //
+        // This runs at every start of the app's process, and Android starts a
+        // process for many reasons with no screen (a job, an alarm, a push, a
+        // widget). So identify opens no session (4.21.2): the session_start
+        // below, sent when a screen comes up, is the open. Before, a phone
+        // that Android woke every 15 minutes showed an open every 15 minutes,
+        // for weeks after anyone last touched it.
         launchJob = scope?.launch {
             identify(context.applicationContext)
         }
@@ -1211,7 +1218,8 @@ object Affiliateo {
             val installReferrer = try { InstallReferrer.get(context) } catch (_: Exception) { null }
             // Off the main thread: the Play services lookup blocks.
             val adIdentifiers = withContext(Dispatchers.IO) { AdIdentifiers.read(context) }
-            val result = client.identify(campaignId, deviceId, deviceInfo, installReferrer, adIdentifiers)
+            // startsSession false: who the phone is, not an open (see configure).
+            val result = client.identify(campaignId, deviceId, deviceInfo, installReferrer, adIdentifiers, startsSession = false)
             lastSentTracking = adIdentifiers.trackingAllowed
             adIdsSent = true
 

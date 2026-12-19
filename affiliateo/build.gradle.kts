@@ -10,6 +10,13 @@ plugins {
     id("maven-publish")
 }
 
+// 4.21.2: a start of the app with no screen is not an open. Android starts an
+//         app's process for many reasons (a job, an alarm, a push, a widget),
+//         and each start identified, which the server counted as an open and
+//         showed on the globe: some phones every 15 minutes, for weeks after
+//         anyone last touched them. identify now says who the phone is without
+//         opening a session (starts_session false); the session_start sent
+//         when a screen comes up is the open. Needs no change in the app.
 // 4.21.1: the red X that hides the bubble (hold it) is a circle, not a rounded square.
 // 4.21.0: the words stay on the chat bubble: "Chat with us", in the person's
 //         language or in the owner's own words, also once the chat was opened.
@@ -234,7 +241,7 @@ plugins {
 // install (Meta / TikTok / Google Ads) gets its source labelled server-side
 // with zero merchant work. Additive, no API changes.
 // 3.0.0: event queue + reset/optOut/optIn/flush + Compose helper.
-version = "4.21.1"
+version = "4.21.2"
 
 android {
     namespace = "com.affiliateo.sdk"

@@ -14,7 +14,8 @@ internal class AffiliateoClient(private val apiUrl: String = "https://affiliateo
         deviceId: String,
         deviceInfo: DeviceInfo,
         installReferrer: String? = null,
-        adIdentifiers: AdIdentifiers? = null
+        adIdentifiers: AdIdentifiers? = null,
+        startsSession: Boolean = true
     ): IdentifyResponse = withContext(Dispatchers.IO) {
         val url = URL("${apiUrl.trimEnd('/')}/api/v1/mobile/identify")
         val conn = url.openConnection() as HttpURLConnection
@@ -22,23 +23,7 @@ internal class AffiliateoClient(private val apiUrl: String = "https://affiliateo
         conn.setRequestProperty("Content-Type", "application/json")
         conn.doOutput = true
 
-        val body = JSONObject().apply {
-            put("campaign_id", campaignId)
-            put("device_id", deviceId)
-            put("device_model", deviceInfo.deviceModel)
-            put("os", deviceInfo.os)
-            put("os_version", deviceInfo.osVersion)
-            put("app_version", deviceInfo.appVersion)
-            put("screen_width", deviceInfo.screenWidth)
-            put("screen_height", deviceInfo.screenHeight)
-            put("timezone", deviceInfo.timezone)
-            put("language", deviceInfo.language)
-            // Play Install Referrer — lets the backend label a paid-ad
-            // install's source (Meta / TikTok / Google Ads).
-            installReferrer?.let { put("install_referrer", it) }
-            // Advertising ids (4.9.0): only what the person allowed, see AdIdentifiers.
-            adIdentifiers?.toMap()?.forEach { (key, value) -> if (value != null) put(key, value) }
-        }
+        val body = identifyBody(campaignId, deviceId, deviceInfo, installReferrer, adIdentifiers?.toMap(), startsSession)
 
         conn.outputStream.use { it.write(body.toString().toByteArray()) }
 
@@ -346,4 +331,35 @@ internal class AffiliateoClient(private val apiUrl: String = "https://affiliateo
     // live here. Since 4.10.0 the obfuscatedAccountId IS the visitor id, which
     // the server already knows from identify, so there is nothing left to
     // register.
+}
+
+/**
+ * What /identify is sent. [startsSession] false (4.21.2) asks the server to
+ * say who the phone is without opening a session: see Affiliateo.identify.
+ * Left out when true, so the request is the same as before 4.21.2.
+ */
+internal fun identifyBody(
+    campaignId: String,
+    deviceId: String,
+    deviceInfo: DeviceInfo,
+    installReferrer: String?,
+    adIdentifiers: Map<String, Any?>?,
+    startsSession: Boolean,
+): JSONObject = JSONObject().apply {
+    put("campaign_id", campaignId)
+    put("device_id", deviceId)
+    put("device_model", deviceInfo.deviceModel)
+    put("os", deviceInfo.os)
+    put("os_version", deviceInfo.osVersion)
+    put("app_version", deviceInfo.appVersion)
+    put("screen_width", deviceInfo.screenWidth)
+    put("screen_height", deviceInfo.screenHeight)
+    put("timezone", deviceInfo.timezone)
+    put("language", deviceInfo.language)
+    // Play Install Referrer: lets the backend label a paid-ad install's
+    // source (Meta / TikTok / Google Ads).
+    installReferrer?.let { put("install_referrer", it) }
+    // Advertising ids (4.9.0): only what the person allowed, see AdIdentifiers.
+    adIdentifiers?.forEach { (key, value) -> if (value != null) put(key, value) }
+    if (!startsSession) put("starts_session", false)
 }
